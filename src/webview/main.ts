@@ -1,0 +1,625 @@
+import './styles.css';
+import { Player } from './player';
+import type { MetaPreview, MetaDetail, Video, HostMessage, StreamOption, AddonInfo } from '../common/types';
+
+declare function acquireVsCodeApi(): {
+  postMessage(msg: unknown): void;
+  getState(): unknown;
+  setState(state: unknown): void;
+};
+
+const vscode = acquireVsCodeApi();
+const app = document.getElementById('app') as HTMLElement;
+const LOGO = (window as unknown as { __logoUri?: string }).__logoUri ?? '';
+
+const TYPE_LABEL: Record<string, string> = { movie: 'Film', series: 'Serial' };
+const CATALOGS = [
+  { id: 'top', label: 'Populer' },
+  { id: 'imdbRating', label: 'Rating Tertinggi' },
+  { id: 'year', label: 'Terbaru' },
+];
+const SERVER_LABEL: Record<string, string> = {
+  idle: 'Server mati', downloading: 'Mengunduh server…', starting: 'Menyalakan…',
+  up: 'Server aktif', error: 'Server gagal',
+};
+
+type Screen = 'grid' | 'search' | 'detail' | 'player' | 'settings';
+type SubSize = 'kecil' | 'sedang' | 'besar';
+const SUB_SCALE: Record<SubSize, number> = { kecil: 0.82, sedang: 1, besar: 1.3 };
+
+interface PlayCtx { metaType: string; id: string; title: string; poster?: string; runtime?: number; }
+
+interface State {
+  screen: Screen;
+  browseScreen: 'grid' | 'search';
+  returnScreen: Screen;
+  catalogType: string;
+  catalogId: string;
+  query: string;
+  items: MetaPreview[];
+  title: string;
+  loading: boolean;
+  error: string | null;
+  detail: MetaDetail | null;
+  detailLoading: boolean;
+  detailSeason: number;
+  server: string;
+  playCtx: PlayCtx | null;
+  addons: AddonInfo[];
+  subSize: SubSize;
+}
+
+const state: State = {
+  screen: 'grid', browseScreen: 'grid', returnScreen: 'detail',
+  catalogType: 'movie', catalogId: 'top', query: '',
+  items: [], title: 'Film · Populer', loading: true, error: null,
+  detail: null, detailLoading: false, detailSeason: 1, server: 'idle', playCtx: null,
+  addons: [], subSize: 'sedang',
+};
+
+let player: Player | null = null;
+
+// ---------- utilities ----------
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+}
+function hue(s: string): number {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360;
+  return h;
+}
+function fallbackBg(name: string): string {
+  const h = hue(name);
+  return `linear-gradient(145deg, hsl(${h} 45% 34%), hsl(${(h + 40) % 360} 48% 18%))`;
+}
+function debounce<T extends (...a: never[]) => void>(fn: T, ms: number): T {
+  let t: number | undefined;
+  return ((...a: never[]) => { window.clearTimeout(t); t = window.setTimeout(() => fn(...a), ms); }) as T;
+}
+function catalogLabel(id: string): string { return CATALOGS.find((c) => c.id === id)?.label ?? id; }
+function send(msg: unknown): void { vscode.postMessage(msg); }
+function parseRuntime(r?: string): number {
+  if (!r) return 0;
+  let sec = 0;
+  const h = r.match(/(\d+)\s*h/i);
+  const m = r.match(/(\d+)\s*m/i);
+  if (h) sec += Number(h[1]) * 3600;
+  if (m) sec += Number(m[1]) * 60;
+  if (!sec) { const n = r.match(/(\d+)/); if (n) sec = Number(n[1]) * 60; } // bare number = minutes
+  return sec;
+}
+
+// ---------- navigation ----------
+function loadCatalog(): void {
+  state.loading = true; state.error = null; state.screen = 'grid'; state.browseScreen = 'grid';
+  state.title = `${TYPE_LABEL[state.catalogType]} · ${catalogLabel(state.catalogId)}`;
+  renderContent();
+  send({ type: 'getCatalog', catalogType: state.catalogType, catalogId: state.catalogId });
+}
+function runSearch(query: string): void {
+  state.query = query;
+  if (!query.trim()) { loadCatalog(); return; }
+  state.loading = true; state.error = null; state.screen = 'search'; state.browseScreen = 'search';
+  state.title = `Hasil: “${query}”`;
+  renderContent();
+  send({ type: 'search', query, catalogType: state.catalogType });
+}
+function openDetail(id: string, type: string): void {
+  state.screen = 'detail'; state.detail = null; state.detailLoading = true; state.detailSeason = 1;
+  renderContent();
+  send({ type: 'getDetail', metaType: type, id });
+}
+function back(): void { state.screen = state.browseScreen; renderContent(); }
+
+// ---------- shell ----------
+function mountShell(): void {
+  app.innerHTML = `
+    <header class="topbar">
+      <button class="brand" id="brand" title="Beranda">
+        <img class="brand__logo" src="${LOGO}" alt="" ${LOGO ? '' : 'hidden'} />
+        <span class="brand__name">MinFlix</span>
+        <span class="brand__dot" id="serverdot" title="Status server"></span>
+      </button>
+      <div class="topbar__actions">
+        <button class="iconbtn" id="settings" title="Pengaturan & addon">&#x2699;</button>
+        <button class="iconbtn" id="popout" title="Buka di tab editor">&#x2197;</button>
+      </div>
+    </header>
+    <div class="searchbar">
+      <span class="searchbar__icon">&#x1F50D;</span>
+      <input id="search" type="search" placeholder="Cari film / serial…" autocomplete="off" />
+    </div>
+    <div class="controls">
+      <div class="segment" id="segment">
+        <button data-type="movie" class="segment__btn is-active">Film</button>
+        <button data-type="series" class="segment__btn">Serial</button>
+      </div>
+      <select class="select" id="catalog">
+        ${CATALOGS.map((c) => `<option value="${c.id}">${c.label}</option>`).join('')}
+      </select>
+    </div>
+    <main id="content" class="content"></main>
+    <div id="modal" class="modal" hidden></div>
+    <div id="overlay" class="overlay" hidden>
+      <div class="overlay__box overlay__box--col">
+        <div class="overlay__row"><div class="spin"></div><span id="overlaytext">Menyiapkan…</span></div>
+        <div class="prog prog--indet" id="prog"><div class="prog__bar" id="progbar"></div></div>
+        <div class="overlay__sub" id="overlaysub">0s</div>
+      </div>
+    </div>
+    <div id="toast" class="toast" hidden></div>
+  `;
+
+  const search = app.querySelector('#search') as HTMLInputElement;
+  const debounced = debounce(() => runSearch(search.value), 420);
+  search.addEventListener('input', debounced);
+  search.addEventListener('search', () => runSearch(search.value));
+
+  app.querySelector('#brand')?.addEventListener('click', () => { search.value = ''; state.query = ''; loadCatalog(); });
+  app.querySelector('#popout')?.addEventListener('click', () => send({ type: 'openInEditor' }));
+  app.querySelector('#settings')?.addEventListener('click', openSettings);
+
+  app.querySelector('#segment')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest('.segment__btn') as HTMLElement | null;
+    if (!btn || btn.dataset.type === state.catalogType) return;
+    state.catalogType = btn.dataset.type as string;
+    app.querySelectorAll('.segment__btn').forEach((b) => b.classList.toggle('is-active', (b as HTMLElement).dataset.type === state.catalogType));
+    if (state.query.trim()) runSearch(state.query); else loadCatalog();
+  });
+  (app.querySelector('#catalog') as HTMLSelectElement).addEventListener('change', (e) => {
+    state.catalogId = (e.target as HTMLSelectElement).value; loadCatalog();
+  });
+  app.querySelector('#modal')?.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement).id === 'modal') closeModal();
+  });
+}
+
+function setServerDot(server: string): void {
+  const dot = app.querySelector('#serverdot') as HTMLElement | null;
+  if (dot) { dot.dataset.state = server; dot.title = SERVER_LABEL[server] ?? server; }
+  const st = app.querySelector('#srvstate') as HTMLElement | null;
+  if (st) st.textContent = SERVER_LABEL[server] ?? server;
+}
+
+// ---------- content ----------
+function renderContent(): void {
+  const content = app.querySelector('#content') as HTMLElement;
+  app.classList.toggle('is-player', state.screen === 'player');
+  if (state.screen === 'player') return; // player manages #content itself
+
+  if (state.screen === 'settings') { content.innerHTML = renderSettings(); wireSettings(content); return; }
+  if (state.screen === 'detail') { content.innerHTML = renderDetail(); wireDetail(content); return; }
+  if (state.loading) { content.innerHTML = sectionHead(state.title) + skeletonGrid(); return; }
+  if (state.error) { content.innerHTML = sectionHead(state.title) + errorBox(state.error); wireErrorRetry(content); return; }
+  if (state.items.length === 0) { content.innerHTML = sectionHead(state.title) + emptyBox(); return; }
+  content.innerHTML = sectionHead(state.title, state.items.length) + grid(state.items);
+  wireCards(content);
+}
+
+function sectionHead(title: string, count?: number): string {
+  return `<h2 class="section__title">${esc(title)}${count ? ` <span class="section__count">${count}</span>` : ''}</h2>`;
+}
+function grid(items: MetaPreview[]): string { return `<div class="grid">${items.map((it, i) => card(it, i)).join('')}</div>`; }
+
+function card(it: MetaPreview, i = 0): string {
+  const year = it.releaseInfo ?? (it.year != null ? String(it.year) : '');
+  const rating = it.imdbRating ? `<span class="card__rating">★ ${esc(it.imdbRating)}</span>` : '';
+  const poster = it.poster ? `<img class="card__img" loading="lazy" src="${esc(it.poster)}" alt="${esc(it.name)}" />` : '';
+  return `
+    <article class="card" style="animation-delay:${Math.min(i, 16) * 28}ms" tabindex="0" role="button" data-id="${esc(it.id)}" data-type="${esc(it.type)}" title="${esc(it.name)}">
+      <div class="card__poster" style="background:${fallbackBg(it.name)}">${poster}<span class="card__play">&#x25B6;</span>${rating}</div>
+      <div class="card__title">${esc(it.name)}</div>
+      <div class="card__meta">${esc(year)}</div>
+    </article>`;
+}
+function wireCards(root: HTMLElement): void {
+  root.querySelectorAll('.card').forEach((el) => {
+    const open = (): void => openDetail((el as HTMLElement).dataset.id as string, (el as HTMLElement).dataset.type as string);
+    el.addEventListener('click', open);
+    el.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Enter' || (e as KeyboardEvent).key === ' ') { e.preventDefault(); open(); }
+    });
+  });
+  imgFallback(root);
+}
+function imgFallback(root: HTMLElement): void {
+  root.querySelectorAll('img').forEach((img) => img.addEventListener('error', () => ((img as HTMLElement).style.display = 'none')));
+}
+
+// ---------- detail ----------
+function renderDetail(): string {
+  if (state.detailLoading) return `<button class="backbtn" id="back">&#x2190; Kembali</button>${detailSkeleton()}`;
+  const d = state.detail;
+  if (!d) return `<button class="backbtn" id="back">&#x2190; Kembali</button>${errorBox('Gagal memuat detail.')}`;
+
+  const year = d.releaseInfo ?? (d.year != null ? String(d.year) : '');
+  const genres = (d.genres ?? d.genre ?? []).slice(0, 4);
+  const metaBits = [year, d.runtime, d.imdbRating ? `★ ${d.imdbRating}` : '']
+    .filter((x): x is string => Boolean(x)).map(esc);
+  const isSeries = d.type === 'series' && Array.isArray(d.videos) && d.videos.length > 0;
+
+  return `
+    <button class="backbtn" id="back">&#x2190; Kembali</button>
+    <section class="hero">
+      <div class="hero__bg" style="background:${fallbackBg(d.name)}">${d.background ? `<img class="hero__img" src="${esc(d.background)}" alt="" />` : ''}</div>
+      <div class="hero__body">
+        <div class="hero__poster" style="background:${fallbackBg(d.name)}">${d.poster ? `<img class="hero__img" src="${esc(d.poster)}" alt="${esc(d.name)}" />` : ''}</div>
+        <div class="hero__info">
+          <h1 class="hero__title">${esc(d.name)}</h1>
+          <div class="hero__meta">${metaBits.join('<span class="dot">·</span>')}</div>
+          <div class="chips">${genres.map((g) => `<span class="chip-tag">${esc(g)}</span>`).join('')}</div>
+        </div>
+      </div>
+    </section>
+    ${isSeries ? '' : `<button class="playbtn" id="play">&#x25B6; Putar</button>`}
+    ${d.description ? `<p class="desc">${esc(d.description)}</p>` : ''}
+    ${renderCredits(d)}
+    ${isSeries ? renderEpisodes(d) : ''}`;
+}
+
+function renderCredits(d: MetaDetail): string {
+  const rows: string[] = [];
+  if (d.cast?.length) rows.push(`<div class="credit"><span>Pemain</span>${esc(d.cast.slice(0, 4).join(', '))}</div>`);
+  if (d.director?.length) rows.push(`<div class="credit"><span>Sutradara</span>${esc(d.director.slice(0, 2).join(', '))}</div>`);
+  return rows.length ? `<div class="credits">${rows.join('')}</div>` : '';
+}
+
+function renderEpisodes(d: MetaDetail): string {
+  const vids = (d.videos ?? []).filter((v) => (v.season ?? 0) > 0);
+  const seasons = Array.from(new Set(vids.map((v) => v.season as number))).sort((a, b) => a - b);
+  if (seasons.length === 0) return '';
+  if (!seasons.includes(state.detailSeason)) state.detailSeason = seasons[0];
+  const eps = vids.filter((v) => v.season === state.detailSeason);
+  return `
+    <div class="eps">
+      <div class="eps__head"><h3>Episode</h3>
+        <select class="select" id="season">${seasons.map((s) => `<option value="${s}" ${s === state.detailSeason ? 'selected' : ''}>Musim ${s}</option>`).join('')}</select>
+      </div>
+      <ul class="eplist">${eps.map((v) => episodeRow(v, d)).join('')}</ul>
+    </div>`;
+}
+function episodeRow(v: Video, d: MetaDetail): string {
+  const num = `S${v.season}·E${v.episode ?? v.number}`;
+  const title = v.name ?? v.title ?? `Episode ${v.episode ?? v.number}`;
+  const thumb = v.thumbnail ? `<img class="ep__thumb" loading="lazy" src="${esc(v.thumbnail)}" alt="" />` : '';
+  return `
+    <li class="ep" role="button" tabindex="0" data-epid="${esc(v.id)}" data-eptitle="${esc(`${d.name} · ${num}`)}" title="Putar ${esc(num)}">
+      <div class="ep__thumbwrap" style="background:${fallbackBg(title)}">${thumb}<span class="ep__play">&#x25B6;</span></div>
+      <div class="ep__body">
+        <div class="ep__num">${esc(num)}</div>
+        <div class="ep__title">${esc(title)}</div>
+        ${v.overview || v.description ? `<div class="ep__overview">${esc((v.overview ?? v.description) as string)}</div>` : ''}
+      </div>
+    </li>`;
+}
+function wireDetail(root: HTMLElement): void {
+  root.querySelector('#back')?.addEventListener('click', back);
+  const d = state.detail;
+  root.querySelector('#play')?.addEventListener('click', () => {
+    if (d) requestStreams({ metaType: d.type, id: d.id, title: d.name, poster: d.poster });
+  });
+  (root.querySelector('#season') as HTMLSelectElement | null)?.addEventListener('change', (e) => {
+    state.detailSeason = Number((e.target as HTMLSelectElement).value); renderContent();
+  });
+  root.querySelectorAll('.ep').forEach((el) => {
+    const play = (): void => {
+      if (!d) return;
+      requestStreams({ metaType: 'series', id: (el as HTMLElement).dataset.epid as string, title: (el as HTMLElement).dataset.eptitle as string, poster: d.poster });
+    };
+    el.addEventListener('click', play);
+    el.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter') { e.preventDefault(); play(); } });
+  });
+  imgFallback(root);
+}
+
+// ---------- streams / picker ----------
+function requestStreams(ctx: PlayCtx): void {
+  state.playCtx = { ...ctx, runtime: ctx.runtime ?? parseRuntime(state.detail?.runtime) };
+  reencodeTried = false;
+  openModal(`<div class="picker"><div class="picker__head">${esc(ctx.title)}</div><div class="picker__loading"><div class="spin"></div> Mencari stream…</div></div>`);
+  send({ type: 'getStreams', metaType: ctx.metaType, id: ctx.id, title: ctx.title, poster: ctx.poster });
+}
+function showStreams(items: StreamOption[], ctx: PlayCtx): void {
+  if (items.length === 0) {
+    openModal(`
+      <div class="picker">
+        <div class="picker__head">${esc(ctx.title)}</div>
+        <div class="state"><div class="state__icon">&#x1F50C;</div><div class="state__title">Tidak ada stream</div>
+        <div class="state__sub">Belum ada stream addon yang punya sumber untuk judul ini. Tambahkan stream addon dulu.</div>
+        <button class="btn" id="addaddon">Tambah stream addon</button></div>
+      </div>`);
+    app.querySelector('#addaddon')?.addEventListener('click', () => { closeModal(); send({ type: 'addAddon' }); });
+    return;
+  }
+  const rows = items.map((s, i) => {
+    const q = s.quality ?? (s.infoHash ? 'TORRENT' : s.isHls ? 'HLS' : 'HTTP');
+    const meta = [
+      s.size ? `&#x1F4BE; ${esc(s.size)}` : '',
+      s.seeders != null ? `&#x1F331; ${s.seeders}` : '',
+      esc(s.source),
+    ].filter(Boolean).join(' <span class="dot">·</span> ');
+    return `
+    <button class="streamrow" data-i="${i}" style="animation-delay:${Math.min(i, 12) * 24}ms" title="${esc(s.title)}">
+      <span class="streamrow__q">${esc(q)}</span>
+      <span class="streamrow__body">
+        <span class="streamrow__title">${esc(s.title)}</span>
+        <span class="streamrow__meta">${meta}</span>
+      </span>
+      <span class="streamrow__go">&#x25B6;</span>
+    </button>`;
+  }).join('');
+  openModal(`<div class="picker"><div class="picker__head">Pilih stream <span class="picker__sub">${esc(ctx.title)}</span></div><div class="picker__list">${rows}</div></div>`);
+  app.querySelectorAll('.streamrow').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const s = items[Number((btn as HTMLElement).dataset.i)];
+      closeModal();
+      showOverlay('Menyiapkan pemutaran… (HD/torrent bisa agak lama)');
+      send({ type: 'resolveStream', stream: s, metaType: ctx.metaType, id: ctx.id, title: ctx.title, poster: ctx.poster, runtime: state.playCtx?.runtime });
+    });
+  });
+}
+
+// ---------- player ----------
+function enterPlayer(pb: import('../common/types').Playback): void {
+  hideOverlay();
+  state.returnScreen = state.screen === 'detail' ? 'detail' : state.browseScreen;
+  state.screen = 'player';
+  app.classList.add('is-player');
+  const content = app.querySelector('#content') as HTMLElement;
+  content.innerHTML = '';
+  player = new Player(content, {
+    onBack: exitPlayer,
+    send,
+    onFatal: handleFatal,
+    onSeekStart: () => showOverlay('Mencari posisi…'),
+  });
+  player.load(pb);
+}
+
+let reencodeTried = false;
+function handleFatal(details: string): void {
+  if (!reencodeTried) {
+    // First failure (often a copied stream MSE can't append): retry re-encoded.
+    reencodeTried = true;
+    player?.destroy();
+    player = null;
+    showOverlay('Codec bermasalah — menyiapkan ulang (re-encode)…');
+    send({ type: 'retryReencode' });
+  } else {
+    exitPlayer();
+    openModal(`<div class="picker"><div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">Gagal memutar</div><div class="state__sub">${esc(details)}</div></div></div>`);
+  }
+}
+function exitPlayer(): void {
+  player?.destroy(); player = null;
+  app.classList.remove('is-player');
+  state.screen = state.returnScreen;
+  renderContent();
+}
+
+// ---------- modal / overlay ----------
+function openModal(html: string): void {
+  const m = app.querySelector('#modal') as HTMLElement;
+  m.innerHTML = `<div class="modal__panel">${html}</div>`;
+  m.removeAttribute('hidden');
+}
+function closeModal(): void { (app.querySelector('#modal') as HTMLElement).setAttribute('hidden', ''); }
+const PREP_PHASE: Record<string, string> = {
+  start: 'Menyiapkan pemutaran…',
+  server: 'Menyalakan streaming server…',
+  ffmpeg: 'Mengunduh ffmpeg (sekali saja)…',
+  probe: 'Memeriksa media…',
+  transcode: 'Menyiapkan video…',
+};
+let prepTimer: number | undefined;
+let prepStart = 0;
+let prepEncoded = 0;
+let prepSpeed = '';
+let prepPercent = -1;
+
+function showOverlay(text: string): void {
+  const o = app.querySelector('#overlay') as HTMLElement;
+  prepStart = Date.now(); prepEncoded = 0; prepSpeed = ''; prepPercent = -1;
+  (app.querySelector('#overlaytext') as HTMLElement).textContent = text;
+  setProgress(-1);
+  updateOverlaySub();
+  o.removeAttribute('hidden');
+  window.clearInterval(prepTimer);
+  prepTimer = window.setInterval(updateOverlaySub, 1000);
+}
+function hideOverlay(): void {
+  window.clearInterval(prepTimer);
+  (app.querySelector('#overlay') as HTMLElement).setAttribute('hidden', '');
+}
+
+// ---------- toast + prefs ----------
+let toastTimer: number | undefined;
+function showToast(msg: string): void {
+  const t = app.querySelector('#toast') as HTMLElement;
+  t.textContent = msg;
+  t.removeAttribute('hidden');
+  // reflow so the transition replays
+  void t.offsetWidth;
+  t.classList.add('is-on');
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { t.classList.remove('is-on'); t.setAttribute('hidden', ''); }, 3200);
+}
+function applySubSize(): void {
+  app.style.setProperty('--sub-scale', String(SUB_SCALE[state.subSize]));
+}
+function persistPrefs(): void {
+  vscode.setState({ subSize: state.subSize });
+}
+
+// ---------- settings screen ----------
+function openSettings(): void {
+  state.screen = 'settings';
+  renderContent();
+  send({ type: 'getAddons' });
+}
+
+function renderSettings(): string {
+  const addonRows = state.addons.length === 0
+    ? `<div class="set__empty">Belum ada addon. Tempel URL manifest addon stream/subtitle di atas untuk menambah.</div>`
+    : state.addons.map((a) => `
+      <div class="addonitem">
+        <div class="addonitem__info">
+          <div class="addonitem__name">${esc(a.name)}</div>
+          <div class="addonitem__meta">${(a.resources ?? []).map((r) => `<span class="rtag">${esc(r)}</span>`).join('')}</div>
+          <div class="addonitem__url">${esc(a.url)}</div>
+        </div>
+        <button class="addonitem__rm" data-url="${esc(a.url)}" title="Hapus addon">&#x2715;</button>
+      </div>`).join('');
+
+  const sizeSeg = (['kecil', 'sedang', 'besar'] as SubSize[]).map((s) =>
+    `<button class="segment__btn ${state.subSize === s ? 'is-active' : ''}" data-size="${s}">${s[0].toUpperCase()}${s.slice(1)}</button>`).join('');
+
+  return `
+    <button class="backbtn" id="back">&#x2190; Kembali</button>
+    <h2 class="section__title">Addon</h2>
+    <div class="addonadd">
+      <input id="addonurl" class="set__input" type="text" placeholder="https://addon.example/manifest.json" autocomplete="off" />
+      <button class="btn" id="addonadd">Tambah</button>
+    </div>
+    <div class="addonlist">${addonRows}</div>
+
+    <h2 class="section__title" style="margin-top:6px">Ukuran subtitle</h2>
+    <div class="segment" id="subsize">${sizeSeg}</div>
+
+    <h2 class="section__title" style="margin-top:6px">Streaming server</h2>
+    <div class="set__actions">
+      <button class="btn btn--ghost" id="clearcache">Bersihkan transcode</button>
+      <button class="btn btn--ghost" id="stopserver">Hentikan server</button>
+    </div>
+    <div class="set__note">Status: <span id="srvstate">${esc(SERVER_LABEL[state.server] ?? state.server)}</span></div>
+
+    <footer class="phasenote">Addon &amp; konten yang kamu akses adalah pilihan &amp; tanggung jawabmu.</footer>`;
+}
+
+function wireSettings(root: HTMLElement): void {
+  root.querySelector('#back')?.addEventListener('click', back);
+  const input = root.querySelector('#addonurl') as HTMLInputElement;
+  const submit = (): void => {
+    const u = input.value.trim();
+    if (!u) return;
+    send({ type: 'addAddonUrl', url: u });
+    input.value = '';
+    showToast('Memeriksa addon…');
+  };
+  root.querySelector('#addonadd')?.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter') submit(); });
+  root.querySelectorAll('.addonitem__rm').forEach((btn) =>
+    btn.addEventListener('click', () => send({ type: 'removeAddon', url: (btn as HTMLElement).dataset.url as string })));
+  root.querySelector('#subsize')?.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest('.segment__btn') as HTMLElement | null;
+    if (!b) return;
+    state.subSize = b.dataset.size as SubSize;
+    applySubSize();
+    persistPrefs();
+    root.querySelectorAll('#subsize .segment__btn').forEach((x) => x.classList.toggle('is-active', (x as HTMLElement).dataset.size === state.subSize));
+    showToast(`Ukuran subtitle: ${state.subSize}`);
+  });
+  root.querySelector('#clearcache')?.addEventListener('click', () => send({ type: 'serverAction', action: 'clearCache' }));
+  root.querySelector('#stopserver')?.addEventListener('click', () => send({ type: 'serverAction', action: 'stop' }));
+}
+function setProgress(percent: number): void {
+  const prog = app.querySelector('#prog') as HTMLElement | null;
+  const bar = app.querySelector('#progbar') as HTMLElement | null;
+  if (!prog || !bar) return;
+  if (percent < 0) {
+    prog.classList.add('prog--indet');
+    bar.style.width = '';
+  } else {
+    prog.classList.remove('prog--indet');
+    bar.style.width = `${Math.max(2, Math.min(100, percent))}%`;
+  }
+}
+function updateOverlaySub(): void {
+  const sub = app.querySelector('#overlaysub') as HTMLElement | null;
+  if (!sub) return;
+  const el = Math.max(0, Math.floor((Date.now() - prepStart) / 1000));
+  const parts: string[] = [];
+  if (prepPercent >= 0) parts.push(`${prepPercent}%`);
+  parts.push(`${el}s`);
+  if (prepEncoded > 0) parts.push(`${prepEncoded}s video siap`);
+  if (prepSpeed) parts.push(prepSpeed);
+  sub.textContent = parts.join(' · ');
+}
+function handlePrep(phase: string, encoded?: number, speed?: string, percent?: number): void {
+  const t = app.querySelector('#overlaytext') as HTMLElement | null;
+  if (t) t.textContent = PREP_PHASE[phase] ?? 'Menyiapkan…';
+  if (typeof encoded === 'number') prepEncoded = encoded;
+  if (speed) prepSpeed = speed;
+  if (typeof percent === 'number') { prepPercent = percent; setProgress(percent); }
+  else if (phase !== 'transcode') setProgress(-1);
+  updateOverlaySub();
+}
+
+// ---------- states ----------
+function skeletonGrid(): string {
+  return `<div class="grid">${Array.from({ length: 9 }).map(() => `<div class="card card--skel"><div class="card__poster shimmer"></div><div class="skelline shimmer"></div></div>`).join('')}</div>`;
+}
+function detailSkeleton(): string {
+  return `<div class="hero"><div class="hero__body"><div class="hero__poster shimmer"></div><div class="hero__info"><div class="skelline shimmer" style="width:70%;height:18px"></div><div class="skelline shimmer" style="width:40%"></div></div></div></div><div class="skelline shimmer" style="width:90%"></div><div class="skelline shimmer" style="width:80%"></div>`;
+}
+function emptyBox(): string {
+  return `<div class="state"><div class="state__icon">&#x1F37F;</div><div class="state__title">Tidak ada hasil</div><div class="state__sub">Coba kata kunci atau katalog lain.</div></div>`;
+}
+function errorBox(msg: string): string {
+  return `<div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">Gagal memuat</div><div class="state__sub">${esc(msg)}</div><button class="btn" id="retry">Coba lagi</button></div>`;
+}
+function wireErrorRetry(root: HTMLElement): void {
+  root.querySelector('#retry')?.addEventListener('click', () => { if (state.browseScreen === 'search') runSearch(state.query); else loadCatalog(); });
+}
+
+// ---------- inbound ----------
+window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
+  const msg = ev.data;
+  switch (msg.type) {
+    case 'serverStatus': state.server = msg.state; setServerDot(msg.state); break;
+    case 'catalog':
+      if (msg.catalogType === state.catalogType && msg.catalogId === state.catalogId && state.screen === 'grid') {
+        state.items = msg.items; state.loading = false; renderContent();
+      }
+      break;
+    case 'searchResults':
+      if (state.screen === 'search') { state.items = msg.items; state.loading = false; renderContent(); }
+      break;
+    case 'detail':
+      state.detail = msg.meta; state.detailLoading = false;
+      if (state.screen === 'detail') renderContent();
+      break;
+    case 'streams':
+      if (state.playCtx && msg.id === state.playCtx.id) showStreams(msg.items, { metaType: msg.metaType, id: msg.id, title: msg.title, poster: msg.poster });
+      break;
+    case 'playback':
+      if (state.screen === 'player' && player) { hideOverlay(); player.load(msg.playback); }
+      else enterPlayer(msg.playback);
+      break;
+    case 'subtitleText': player?.setSubtitleText(msg.trackId, msg.vtt); break;
+    case 'prepProgress': handlePrep(msg.phase, msg.encoded, msg.speed, msg.percent); break;
+    case 'addons': state.addons = msg.items; if (state.screen === 'settings') renderContent(); break;
+    case 'addonResult': showToast(msg.ok ? `✓ ${msg.message}` : `✕ ${msg.message}`); break;
+    case 'toast': showToast(msg.message); break;
+    case 'streamError': hideOverlay(); closeModal(); if (player) player.streamError(msg.message); else openModal(`<div class="picker"><div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">Gagal menyiapkan stream</div><div class="state__sub">${esc(msg.message)}</div></div></div>`); break;
+    case 'error':
+      if (msg.scope === 'detail') { state.detailLoading = false; if (state.screen === 'detail') renderContent(); }
+      else if (msg.scope === 'streams') { hideOverlay(); closeModal(); }
+      else if (msg.scope === 'subtitle') { player?.subtitleFailed(); }
+      else if (state.screen !== 'player') { state.loading = false; state.error = msg.message; renderContent(); }
+      break;
+    case 'reload':
+      (app.querySelector('#search') as HTMLInputElement).value = ''; state.query = '';
+      if (player) exitPlayer();
+      loadCatalog();
+      break;
+  }
+});
+
+// ---------- boot ----------
+mountShell();
+const saved = vscode.getState() as { subSize?: SubSize } | undefined;
+if (saved?.subSize) state.subSize = saved.subSize;
+applySubSize();
+send({ type: 'ready' });
+loadCatalog();

@@ -1,0 +1,359 @@
+import * as vscode from 'vscode';
+import * as http from 'http';
+import * as https from 'https';
+import * as fs from 'fs';
+import * as path from 'path';
+import { spawn, ChildProcess, execFile } from 'child_process';
+
+// Static Windows ffmpeg build (GPL, includes libmp3lame) for standalone use.
+const FFMPEG_ZIP_URL = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+
+interface Session {
+  proc: ChildProcess;
+  dir: string;
+}
+
+// Seconds of video to buffer before starting playback. The prep progress bar
+// fills toward this, so the percentage is meaningful (startup buffer filled).
+const PREP_TARGET = 6;
+
+/**
+ * Fixes the VS Code webview's missing AAC decoder: transcodes any stream to an
+ * HLS (MPEG-TS) playlist with H.264 video (copied when possible) + MP3 audio,
+ * which the webview CAN play via hls.js. Serves it over a local HTTP server.
+ */
+export class Transcoder {
+  private server?: http.Server;
+  private port = 0;
+  private readonly sessions = new Map<string, Session>();
+  private readonly baseDir: string;
+  private readonly out: vscode.OutputChannel;
+
+  constructor(private readonly ctx: vscode.ExtensionContext) {
+    this.baseDir = path.join(ctx.globalStorageUri.fsPath, 'transcode');
+    this.out = vscode.window.createOutputChannel('MinFlix Transcoder');
+  }
+
+  /** Path to ffmpeg/ffprobe: prefer a Stremio install, else a downloaded copy. */
+  private tools(): { ffmpeg: string; ffprobe: string } | undefined {
+    const local = process.env.LOCALAPPDATA ?? '';
+    const candidates = [
+      { ffmpeg: path.join(local, 'Programs', 'stremio', 'ffmpeg.exe'), ffprobe: path.join(local, 'Programs', 'stremio', 'ffprobe.exe') },
+      { ffmpeg: path.join(this.baseDir, 'ffmpeg.exe'), ffprobe: path.join(this.baseDir, 'ffprobe.exe') },
+    ];
+    return candidates.find((c) => fs.existsSync(c.ffmpeg) && fs.existsSync(c.ffprobe));
+  }
+
+  hasTools(): boolean {
+    return !!this.tools();
+  }
+
+  /** Ensure ffmpeg/ffprobe exist; download a static build on first use if needed. */
+  private async ensureTools(
+    onProgress?: (p: { phase: string; percent?: number }) => void,
+  ): Promise<{ ffmpeg: string; ffprobe: string }> {
+    const found = this.tools();
+    if (found) return found;
+    if (process.platform !== 'win32') {
+      throw new Error('ffmpeg tidak ditemukan. Pasang ffmpeg di PATH sistem.');
+    }
+    onProgress?.({ phase: 'ffmpeg', percent: 0 });
+    await this.downloadFfmpeg(onProgress);
+    const after = this.tools();
+    if (!after) throw new Error('Gagal menyiapkan ffmpeg.');
+    return after;
+  }
+
+  private async downloadFfmpeg(onProgress?: (p: { phase: string; percent?: number }) => void): Promise<void> {
+    fs.mkdirSync(this.baseDir, { recursive: true });
+    const zip = path.join(this.baseDir, 'ffmpeg.zip');
+    const extract = path.join(this.baseDir, 'ffmpeg-dl');
+    this.out.appendLine('[ffmpeg] mengunduh build statis (sekali saja)…');
+    await this.downloadFile(FFMPEG_ZIP_URL, zip, onProgress);
+    this.out.appendLine('[ffmpeg] mengekstrak…');
+    fs.rmSync(extract, { recursive: true, force: true });
+    await this.extractZip(zip, extract);
+    const ff = this.findExe(extract, 'ffmpeg.exe');
+    const fp = this.findExe(extract, 'ffprobe.exe');
+    if (!ff || !fp) throw new Error('ffmpeg.exe/ffprobe.exe tidak ditemukan dalam arsip.');
+    fs.copyFileSync(ff, path.join(this.baseDir, 'ffmpeg.exe'));
+    fs.copyFileSync(fp, path.join(this.baseDir, 'ffprobe.exe'));
+    fs.rmSync(zip, { force: true });
+    fs.rmSync(extract, { recursive: true, force: true });
+    this.out.appendLine('[ffmpeg] siap.');
+  }
+
+  private downloadFile(
+    url: string,
+    dest: string,
+    onProgress?: (p: { phase: string; percent?: number }) => void,
+    redirects = 5,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const lib = url.startsWith('https') ? https : http;
+      const req = lib.get(url, (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirects <= 0) return reject(new Error('too many redirects'));
+          return resolve(this.downloadFile(new URL(res.headers.location, url).toString(), dest, onProgress, redirects - 1));
+        }
+        if (status !== 200) {
+          res.resume();
+          return reject(new Error(`HTTP ${status} saat unduh ffmpeg`));
+        }
+        const total = Number(res.headers['content-length'] ?? 0);
+        let got = 0;
+        const out = fs.createWriteStream(dest);
+        res.on('data', (c) => {
+          got += (c as Buffer).length;
+          if (total) onProgress?.({ phase: 'ffmpeg', percent: Math.round((got / total) * 100) });
+        });
+        res.pipe(out);
+        out.on('finish', () => out.close(() => resolve()));
+        out.on('error', reject);
+      });
+      req.on('error', reject);
+      req.setTimeout(600_000, () => req.destroy(new Error('timeout unduh ffmpeg')));
+    });
+  }
+
+  private extractZip(zip: string, dir: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const p = spawn('powershell', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Expand-Archive -LiteralPath '${zip.replace(/'/g, "''")}' -DestinationPath '${dir.replace(/'/g, "''")}' -Force`,
+      ]);
+      p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`ekstraksi gagal (kode ${code})`))));
+      p.on('error', reject);
+    });
+  }
+
+  private findExe(dir: string, name: string): string | undefined {
+    let found: string | undefined;
+    const walk = (d: string): void => {
+      if (found) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(d, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (found) return;
+        const full = path.join(d, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (e.name.toLowerCase() === name) found = full;
+      }
+    };
+    walk(dir);
+    return found;
+  }
+
+  private ensureHttp(): Promise<number> {
+    if (this.server && this.port) return Promise.resolve(this.port);
+    fs.mkdirSync(this.baseDir, { recursive: true });
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => this.serve(req, res));
+      server.on('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        this.server = server;
+        this.port = typeof addr === 'object' && addr ? addr.port : 0;
+        resolve(this.port);
+      });
+    });
+  }
+
+  private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const rel = decodeURIComponent((req.url ?? '').split('?')[0]).replace(/^\/+/, '');
+    const full = path.normalize(path.join(this.baseDir, rel));
+    if (!full.startsWith(this.baseDir)) {
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
+    fs.readFile(full, (err, data) => {
+      if (err) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      const ct = full.endsWith('.m3u8')
+        ? 'application/vnd.apple.mpegurl'
+        : full.endsWith('.ts')
+          ? 'video/mp2t'
+          : 'application/octet-stream';
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.end(data);
+    });
+  }
+
+  private probe(ffprobe: string, input: string): Promise<{ videoCodec: string; pixFmt: string; duration: number }> {
+    return new Promise((resolve) => {
+      execFile(
+        ffprobe,
+        ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,pix_fmt:format=duration', '-of', 'json', input],
+        { timeout: 15_000 },
+        (err, stdout) => {
+          if (err) return resolve({ videoCodec: '', pixFmt: '', duration: 0 });
+          try {
+            const j = JSON.parse(stdout) as {
+              streams?: Array<{ codec_name?: string; pix_fmt?: string }>;
+              format?: { duration?: string };
+            };
+            resolve({
+              videoCodec: j.streams?.[0]?.codec_name ?? '',
+              pixFmt: j.streams?.[0]?.pix_fmt ?? '',
+              duration: parseFloat(j.format?.duration ?? '0') || 0,
+            });
+          } catch {
+            resolve({ videoCodec: '', pixFmt: '', duration: 0 });
+          }
+        },
+      );
+    });
+  }
+
+  /** Start transcoding `mediaUrl`; resolves to the local HLS playlist URL + source duration. */
+  async start(
+    mediaUrl: string,
+    onProgress?: (p: { phase: string; encoded?: number; speed?: string; percent?: number }) => void,
+    forceReencode = false,
+    seekTime = 0,
+  ): Promise<{ url: string; duration: number }> {
+    const tools = await this.ensureTools(onProgress);
+    const port = await this.ensureHttp();
+    const id = `s${Date.now().toString(36)}`;
+    const dir = path.join(this.baseDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+
+    onProgress?.({ phase: 'probe' });
+    const { videoCodec, pixFmt, duration } = await this.probe(tools.ffprobe, mediaUrl);
+    // Copy only standard 8-bit H.264 (what the webview's MSE can play); re-encode
+    // HEVC, 10-bit (Hi10P yuv420p10le), 4:2:2/4:4:4, etc.
+    const canCopy = !forceReencode && videoCodec === 'h264' && ['yuv420p', 'yuvj420p'].includes(pixFmt);
+    const videoArgs = canCopy
+      ? ['-c:v', 'copy']
+      : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p'];
+
+    // Keep the read alive if the torrent-backed HTTP source stalls while buffering.
+    const inputArgs = /^https?:/i.test(mediaUrl)
+      ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']
+      : [];
+
+    const args = [
+      '-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
+      ...inputArgs,
+      ...(seekTime > 0 ? ['-ss', String(Math.floor(seekTime))] : []), // transcode-seek: start at this movie time
+      '-i', mediaUrl,
+      ...videoArgs,
+      '-c:a', 'libmp3lame', '-b:a', '192k', '-ac', '2',
+      '-f', 'hls', '-hls_time', '2', '-hls_list_size', '0',
+      '-hls_playlist_type', 'event', '-hls_segment_type', 'mpegts',
+      '-hls_segment_filename', path.join(dir, 'seg%05d.ts'),
+      path.join(dir, 'out.m3u8'),
+    ];
+
+    this.out.appendLine(`[xcode ${id}] ${videoCodec || '?'}/${pixFmt || '?'} video:${canCopy ? 'copy' : 're-encode'} audio:mp3  ${mediaUrl.slice(0, 80)}`);
+    onProgress?.({ phase: 'transcode' });
+    const proc = spawn(tools.ffmpeg, args);
+    let errTail = '';
+    let encoded = 0;
+    let speed = '';
+    proc.stdout?.on('data', (d) => {
+      for (const line of String(d).split('\n')) {
+        const eq = line.indexOf('=');
+        if (eq < 0) continue;
+        const k = line.slice(0, eq);
+        const v = line.slice(eq + 1).trim();
+        if (k === 'out_time') {
+          const s = parseTs(v);
+          if (!isNaN(s)) encoded = s;
+        } else if (k === 'speed') {
+          speed = v;
+        } else if (k === 'progress') {
+          onProgress?.({
+            phase: 'transcode',
+            encoded: Math.floor(encoded),
+            speed,
+            percent: Math.min(100, Math.round((encoded / PREP_TARGET) * 100)),
+          });
+        }
+      }
+    });
+    proc.stderr?.on('data', (d) => {
+      const s = String(d);
+      errTail = (errTail + s).slice(-1000);
+      this.out.append(`[xcode ${id}] ${s}`);
+    });
+    proc.on('exit', (code) => this.out.appendLine(`[xcode ${id}] ffmpeg exit ${code}`));
+    this.sessions.set(id, { proc, dir });
+
+    await this.waitForReady(path.join(dir, 'out.m3u8'), 90_000, proc, () => errTail, () => encoded);
+    return { url: `http://127.0.0.1:${port}/${id}/out.m3u8`, duration };
+  }
+
+  /** Resolve once a startup buffer (PREP_TARGET seconds, with a playlist segment)
+   *  is ready — or sooner if ffmpeg ends/times out but at least one segment exists. */
+  private waitForReady(
+    file: string,
+    timeoutMs: number,
+    proc: ChildProcess,
+    getErr: () => string,
+    getEncoded: () => number,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      let exited = false;
+      proc.on('exit', () => (exited = true));
+      const hasSegment = (): boolean => {
+        try {
+          return fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('.ts');
+        } catch {
+          return false;
+        }
+      };
+      const tick = (): void => {
+        if (hasSegment() && (getEncoded() >= PREP_TARGET || exited)) return resolve();
+        if (exited) {
+          if (hasSegment()) return resolve();
+          const detail = getErr().trim().split('\n').filter(Boolean).slice(-2).join(' | ');
+          return reject(new Error(`ffmpeg gagal: ${detail || 'tidak ada pesan error'}`));
+        }
+        if (Date.now() > deadline) {
+          if (hasSegment()) return resolve();
+          return reject(new Error('Timeout menyiapkan transcode.'));
+        }
+        setTimeout(tick, 200);
+      };
+      tick();
+    });
+  }
+
+  stopAll(): void {
+    for (const [id, s] of this.sessions) {
+      try {
+        s.proc.kill();
+      } catch {
+        /* ignore */
+      }
+      fs.rm(s.dir, { recursive: true, force: true }, () => undefined);
+      this.sessions.delete(id);
+    }
+  }
+
+  dispose(): void {
+    this.stopAll();
+    this.server?.close();
+    this.out.dispose();
+  }
+}
+
+function parseTs(s: string): number {
+  const m = s.match(/(\d+):(\d{2}):(\d{2})(?:\.(\d+))?/);
+  if (!m) return NaN;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number('0.' + (m[4] ?? '0'));
+}

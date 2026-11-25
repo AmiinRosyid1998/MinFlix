@@ -1,0 +1,342 @@
+import * as vscode from 'vscode';
+import { ServerManager } from '../host/serverManager';
+import { StremioService } from '../host/stremioService';
+import { AddonStore } from '../host/addonStore';
+import { ProgressStore } from '../host/progressStore';
+import { Transcoder } from '../host/transcoder';
+import { getText } from '../host/http';
+import type { HostMessage, ClientMessage, StreamOption, Playback } from '../common/types';
+
+// Reliable public-domain test asset (verified playable in-browser).
+const TEST_STREAM = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
+
+export class CineDockViewProvider implements vscode.WebviewViewProvider {
+  static readonly viewId = 'cinedock.view';
+
+  private view?: vscode.WebviewView;
+  private panel?: vscode.WebviewPanel;
+  private lastResolve?: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; forceReencode: boolean; runtime?: number };
+
+  constructor(
+    private readonly ctx: vscode.ExtensionContext,
+    private readonly server: ServerManager,
+    private readonly stremio: StremioService,
+    private readonly addons: AddonStore,
+    private readonly progress: ProgressStore,
+    private readonly transcoder: Transcoder,
+  ) {}
+
+  resolveWebviewView(view: vscode.WebviewView): void {
+    this.view = view;
+    view.webview.options = this.webviewOptions();
+    view.webview.html = this.html(view.webview);
+    this.wire(view.webview);
+  }
+
+  openInEditor(): void {
+    if (this.panel) {
+      this.panel.reveal(vscode.ViewColumn.Active);
+      return;
+    }
+    this.panel = vscode.window.createWebviewPanel(
+      'cinedock.panel',
+      'MinFlix',
+      vscode.ViewColumn.Active,
+      this.webviewOptions(),
+    );
+    this.panel.webview.html = this.html(this.panel.webview);
+    this.wire(this.panel.webview);
+    this.panel.onDidDispose(() => (this.panel = undefined));
+  }
+
+  refresh(): void {
+    this.post({ type: 'reload' });
+  }
+
+  // ---- commands ----
+  async addAddon(): Promise<void> {
+    const input = await vscode.window.showInputBox({
+      title: 'Tambah Stremio Addon',
+      prompt: 'Tempel URL manifest addon (stream / subtitle)',
+      placeHolder: 'https://contoh-addon.example/manifest.json',
+      ignoreFocusOut: true,
+    });
+    if (!input) return;
+    try {
+      const addon = await this.addons.add(input);
+      vscode.window.showInformationMessage(
+        `Addon "${addon.name}" ditambahkan (${addon.resources.join(', ') || 'tanpa resource'}).`,
+      );
+    } catch (e) {
+      vscode.window.showErrorMessage(`Gagal menambah addon: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async manageAddons(): Promise<void> {
+    const list = this.addons.list();
+    if (list.length === 0) {
+      const pick = await vscode.window.showInformationMessage('Belum ada addon.', 'Tambah addon');
+      if (pick) await this.addAddon();
+      return;
+    }
+    const pick = await vscode.window.showQuickPick(
+      list.map((a) => ({ label: a.name, description: a.resources.join(', '), detail: a.url, url: a.url })),
+      { title: 'Addon terpasang — pilih untuk hapus', placeHolder: 'Pilih addon untuk dihapus' },
+    );
+    if (pick) {
+      await this.addons.remove(pick.url);
+      vscode.window.showInformationMessage(`Addon "${pick.label}" dihapus.`);
+    }
+  }
+
+  async playTest(): Promise<void> {
+    await vscode.commands.executeCommand('cinedock.view.focus');
+    try {
+      this.transcoder.stopAll();
+      const { url: playlistUrl, duration } = await this.transcoder.start(TEST_STREAM, (p) =>
+        this.post({ type: 'prepProgress', ...p }),
+      );
+      const playback: Playback = {
+        id: 'test:sintel',
+        metaType: 'movie',
+        title: 'Sintel Trailer (Tes)',
+        directUrl: playlistUrl,
+        transcodeUrl: playlistUrl,
+        isHls: true,
+        subtitles: [],
+        duration,
+      };
+      setTimeout(() => this.post({ type: 'playback', playback }), 100);
+    } catch (e) {
+      vscode.window.showErrorMessage(`Gagal transcode video tes: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  private post(msg: HostMessage): void {
+    this.view?.webview.postMessage(msg);
+    this.panel?.webview.postMessage(msg);
+  }
+
+  private webviewOptions(): vscode.WebviewOptions {
+    return {
+      enableScripts: true,
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.ctx.extensionUri, 'dist'),
+        vscode.Uri.joinPath(this.ctx.extensionUri, 'media'),
+      ],
+    };
+  }
+
+  private wire(webview: vscode.Webview): void {
+    const post = (msg: HostMessage): void => {
+      void webview.postMessage(msg);
+    };
+    const fail = (scope: string, e: unknown): void =>
+      post({ type: 'error', scope, message: e instanceof Error ? e.message : String(e) });
+
+    const sub = this.server.onDidChange((s) => post({ type: 'serverStatus', state: s.state, detail: s.detail }));
+
+    const recv = webview.onDidReceiveMessage(async (m: ClientMessage) => {
+      switch (m.type) {
+        case 'ready':
+          post({ type: 'serverStatus', state: this.server.state });
+          break;
+        case 'getCatalog':
+          try {
+            const items = await this.stremio.getCatalog(m.catalogType, m.catalogId);
+            post({ type: 'catalog', catalogType: m.catalogType, catalogId: m.catalogId, items });
+          } catch (e) {
+            fail('catalog', e);
+          }
+          break;
+        case 'search':
+          try {
+            post({ type: 'searchResults', query: m.query, items: await this.stremio.search(m.query, m.catalogType) });
+          } catch (e) {
+            fail('search', e);
+          }
+          break;
+        case 'getDetail':
+          try {
+            post({ type: 'detail', meta: await this.stremio.getMeta(m.metaType, m.id) });
+          } catch (e) {
+            fail('detail', e);
+          }
+          break;
+        case 'getStreams':
+          try {
+            const items = await this.stremio.getStreams(m.metaType, m.id);
+            post({ type: 'streams', metaType: m.metaType, id: m.id, title: m.title, poster: m.poster, items });
+          } catch (e) {
+            fail('streams', e);
+          }
+          break;
+        case 'resolveStream':
+          this.lastResolve = { stream: m.stream, metaType: m.metaType, id: m.id, title: m.title, poster: m.poster, forceReencode: false, runtime: m.runtime };
+          try {
+            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, false, 0) });
+          } catch (e) {
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
+        case 'retryReencode':
+          if (!this.lastResolve) {
+            post({ type: 'streamError', message: 'Tidak ada stream untuk diputar ulang.' });
+            break;
+          }
+          this.lastResolve.forceReencode = true;
+          try {
+            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, true, 0) });
+          } catch (e) {
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
+        case 'seek':
+          if (!this.lastResolve) break;
+          try {
+            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, this.lastResolve.forceReencode, Math.max(0, m.time)) });
+          } catch (e) {
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
+        case 'getSubtitleText':
+          try {
+            await this.server.ensureStarted();
+            const vtt = await getText(this.server.subtitlesVttUrl(m.url));
+            post({ type: 'subtitleText', trackId: m.trackId, vtt });
+          } catch (e) {
+            fail('subtitle', e);
+          }
+          break;
+        case 'saveProgress':
+          await this.progress.set({
+            id: m.id, metaType: m.metaType, name: m.name, poster: m.poster,
+            position: m.position, duration: m.duration, updatedAt: Date.now(),
+          });
+          break;
+        case 'addAddon':
+          await this.addAddon();
+          break;
+        case 'manageAddons':
+          await this.manageAddons();
+          break;
+        case 'getAddons':
+          post({ type: 'addons', items: this.addons.list() });
+          break;
+        case 'addAddonUrl':
+          try {
+            const a = await this.addons.add(m.url);
+            post({ type: 'addonResult', ok: true, message: `"${a.name}" ditambahkan (${a.resources.join(', ') || 'tanpa resource'})` });
+          } catch (e) {
+            post({ type: 'addonResult', ok: false, message: e instanceof Error ? e.message : String(e) });
+          }
+          post({ type: 'addons', items: this.addons.list() });
+          break;
+        case 'removeAddon':
+          await this.addons.remove(m.url);
+          post({ type: 'addons', items: this.addons.list() });
+          break;
+        case 'serverAction':
+          if (m.action === 'stop') {
+            this.server.stop();
+            post({ type: 'toast', message: 'Streaming server dihentikan.' });
+          } else {
+            this.transcoder.stopAll();
+            post({ type: 'toast', message: 'Cache transcode dibersihkan.' });
+          }
+          break;
+        case 'checkServer':
+          await this.server.ensureStarted();
+          break;
+        case 'openInEditor':
+          this.openInEditor();
+          break;
+      }
+    });
+
+    this.ctx.subscriptions.push(sub, recv);
+  }
+
+  private async resolvePlayback(
+    ctx: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; runtime?: number },
+    forceReencode: boolean,
+    seekTime: number,
+  ): Promise<Playback> {
+    const { stream, metaType, id, title, poster } = ctx;
+    this.transcoder.stopAll(); // a single active playback at a time
+    this.post({ type: 'prepProgress', phase: seekTime > 0 || forceReencode ? 'transcode' : 'start' });
+
+    // Resolve the source media URL that ffmpeg will read.
+    let mediaUrl: string;
+    if (stream.infoHash) {
+      this.post({ type: 'prepProgress', phase: 'server' });
+      await this.server.ensureStarted();
+      mediaUrl = this.server.streamUrl(stream.infoHash, stream.fileIdx ?? 0);
+    } else if (stream.url) {
+      mediaUrl = stream.url;
+    } else {
+      throw new Error('Stream tidak punya URL maupun infoHash.');
+    }
+
+    // The VS Code webview can't decode AAC, so always transcode to H.264+MP3 HLS.
+    const { url: playlistUrl, duration } = await this.transcoder.start(
+      mediaUrl,
+      (p) => this.post({ type: 'prepProgress', ...p }),
+      forceReencode,
+      seekTime,
+    );
+
+    const addonSubs = await this.stremio.getSubtitles(metaType, id).catch(() => []);
+    const subtitles = [...(stream.subtitles ?? []), ...addonSubs];
+
+    // ffprobe can read a wrong/short duration on a barely-buffered torrent; fall
+    // back to the Cinemeta runtime hint when the probed value is implausibly small.
+    const hint = ctx.runtime ?? 0;
+    const finalDuration = hint > 0 && (!duration || duration < hint * 0.5) ? hint : duration;
+
+    return {
+      id, metaType, title, poster,
+      directUrl: playlistUrl, transcodeUrl: playlistUrl, isHls: true,
+      subtitles, duration: finalDuration, startOffset: seekTime,
+    };
+  }
+
+  private html(webview: vscode.Webview): string {
+    const nonce = nonceStr();
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'dist', 'webview.js'));
+    const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'dist', 'webview.css'));
+    const logoUri = webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', 'logo.png'));
+    const csp = [
+      `default-src 'none'`,
+      `img-src ${webview.cspSource} https: http://127.0.0.1:11470 data:`,
+      `style-src ${webview.cspSource} 'unsafe-inline'`,
+      `font-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+      `media-src http://127.0.0.1:11470 https: http: data: blob:`,
+      `connect-src http://127.0.0.1:11470 https: http:`,
+    ].join('; ');
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link href="${styleUri}" rel="stylesheet" />
+  <title>MinFlix</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script nonce="${nonce}">window.__logoUri=${JSON.stringify(logoUri.toString())};</script>
+  <script nonce="${nonce}" src="${scriptUri}"></script>
+</body>
+</html>`;
+  }
+}
+
+function nonceStr(): string {
+  let text = '';
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  for (let i = 0; i < 32; i++) text += chars.charAt(Math.floor(Math.random() * chars.length));
+  return text;
+}
