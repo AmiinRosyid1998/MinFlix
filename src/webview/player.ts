@@ -1,4 +1,5 @@
 import Hls from 'hls.js';
+import { t } from '../common/i18n';
 import type { Playback } from '../common/types';
 
 interface Cue {
@@ -55,15 +56,15 @@ export class Player {
     this.applyDuration();
     if (pb.isHls && pb.directUrl) this.loadHls(pb.directUrl);
     else if (pb.directUrl) this.loadDirect(pb.directUrl);
-    else this.showError('Stream tidak punya sumber yang bisa diputar.');
+    else this.showError(t('player.noSource'));
   }
 
   setSubtitleText(trackId: string, vtt: string): void {
     if (trackId !== this.activeSub) return;
     this.cues = parseVtt(vtt);
     this.renderCue();
-    const label = this.pb?.subtitles.find((s) => s.id === trackId)?.label ?? 'Subtitle';
-    this.toast(this.cues.length > 0 ? `Subtitle "${label}" aktif` : `Subtitle "${label}" kosong / gagal dibaca`);
+    const label = this.pb?.subtitles.find((s) => s.id === trackId)?.label ?? t('player.subtitle');
+    this.toast(this.cues.length > 0 ? t('player.subActive', { label }) : t('player.subEmpty', { label }));
   }
 
   streamError(message: string): void {
@@ -100,15 +101,15 @@ export class Player {
       this.hls.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          this.toast('Jaringan transcode terputus, menyambung ulang…');
+          this.toast(t('player.reconnecting'));
           this.hls?.startLoad();
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && this.hlsRecover < 2) {
           this.hlsRecover++;
-          this.toast('Memulihkan pemutaran…');
+          this.toast(t('player.recovering'));
           this.hls?.recoverMediaError();
         } else {
           this.hls?.destroy();
-          this.host.onFatal(data.details ?? 'error tidak diketahui');
+          this.host.onFatal(data.details ?? '');
         }
       });
       this.ready();
@@ -116,7 +117,7 @@ export class Player {
       this.video.src = url;
       this.ready();
     } else {
-      this.showError('Browser tidak mendukung HLS.');
+      this.showError(t('player.noHls'));
     }
   }
 
@@ -159,11 +160,11 @@ export class Player {
 
   private fallbackTranscode(): void {
     if (this.usingTranscode || !this.pb?.transcodeUrl) {
-      this.showError('Stream tidak bisa diputar langsung dan tidak ada opsi transcode.');
+      this.showError(t('player.transcodeFail'));
       return;
     }
     this.usingTranscode = true;
-    this.toast('Codec tidak didukung — mengonversi (transcode)…');
+    this.toast(t('prep.transcode'));
     this.loadHls(this.pb.transcodeUrl);
   }
 
@@ -174,25 +175,25 @@ export class Player {
         <video class="player__video" playsinline></video>
         <div class="player__subs" data-el="subs"></div>
         <div class="player__spinner" data-el="spinner"><span class="player__bufpct" data-el="bufpct"></span></div>
-        <button class="player__big" data-el="big" title="Putar/Jeda">&#x25B6;</button>
-        <button class="player__unmute" data-el="unmute" hidden>&#x1F50A; Klik untuk suara</button>
+        <button class="player__big" data-el="big" title="${t('player.playPause')}">&#x25B6;</button>
+        <button class="player__unmute" data-el="unmute" hidden>${t('player.clickSound')}</button>
         <div class="player__toast" data-el="toast"></div>
         <div class="player__top">
-          <button class="backbtn" data-el="back">&#x2190; Kembali</button>
+          <button class="backbtn" data-el="back">&#x2190; ${t('nav.back')}</button>
           <div class="player__title">${escapeHtml(this.pb?.title ?? '')}</div>
         </div>
         <div class="player__menu" data-el="ccmenu" hidden>
-          <input class="player__menu-search" data-el="ccsearch" placeholder="Cari bahasa…" />
+          <input class="player__menu-search" data-el="ccsearch" placeholder="${t('player.searchLang')}" />
           <div class="player__menu-list" data-el="ccitems"></div>
           <div class="player__sync">
-            <span class="player__sync-label">Sinkron (delay)</span>
+            <span class="player__sync-label">${t('player.sync')}</span>
             <div class="player__sync-ctrl">
-              <button class="player__sync-btn" data-el="sync-down" title="Subtitle lebih cepat (-0,5s)">&#8722;</button>
+              <button class="player__sync-btn" data-el="sync-down" title="${t('player.syncFaster')}">&#8722;</button>
               <span class="player__sync-val" data-el="sync-val">0,0s</span>
-              <button class="player__sync-btn" data-el="sync-up" title="Subtitle lebih lambat (+0,5s)">+</button>
+              <button class="player__sync-btn" data-el="sync-up" title="${t('player.syncSlower')}">+</button>
             </div>
           </div>
-          <button class="player__menu-file" data-el="ccfile">&#x1F4C1; Muat dari file (.srt/.vtt)…</button>
+          <button class="player__menu-file" data-el="ccfile">${t('player.loadFile')}</button>
         </div>
 
         <div class="player__controls" data-el="controls">
@@ -203,16 +204,16 @@ export class Player {
           </div>
           <div class="player__btnrow">
             <div class="player__group">
-              <button class="pbtn pbtn--skip" data-el="back10" title="Mundur 10 detik"><span>&#x21BA;</span><i>10</i></button>
-              <button class="pbtn pbtn--play" data-el="play" title="Putar/Jeda">&#x25B6;</button>
-              <button class="pbtn pbtn--skip" data-el="fwd10" title="Maju 10 detik"><span>&#x21BB;</span><i>10</i></button>
-              <button class="pbtn" data-el="mute" title="Bisukan">&#x1F50A;</button>
+              <button class="pbtn pbtn--skip" data-el="back10" title="${t('player.back10')}"><span>&#x21BA;</span><i>10</i></button>
+              <button class="pbtn pbtn--play" data-el="play" title="${t('player.playPause')}">&#x25B6;</button>
+              <button class="pbtn pbtn--skip" data-el="fwd10" title="${t('player.fwd10')}"><span>&#x21BB;</span><i>10</i></button>
+              <button class="pbtn" data-el="mute" title="${t('player.mute')}">&#x1F50A;</button>
               <input class="player__vol" data-el="vol" type="range" min="0" max="1" value="1" step="0.05" />
             </div>
             <div class="player__group">
-              <button class="pbtn" data-el="cc" title="Subtitle">CC</button>
-              <button class="pbtn" data-el="pip" title="Picture-in-Picture">&#x29C9;</button>
-              <button class="pbtn" data-el="full" title="Layar penuh">&#x26F6;</button>
+              <button class="pbtn" data-el="cc" title="${t('player.subtitle')}">CC</button>
+              <button class="pbtn" data-el="pip" title="${t('player.pip')}">&#x29C9;</button>
+              <button class="pbtn" data-el="full" title="${t('player.fullscreen')}">&#x26F6;</button>
             </div>
           </div>
         </div>
@@ -317,11 +318,11 @@ export class Player {
     this.subOffset = Math.round((this.subOffset + delta) * 10) / 10;
     this.q('[data-el="sync-val"]').textContent = fmtOffset(this.subOffset);
     this.renderCue();
-    this.toast(`Sinkron subtitle: ${fmtOffset(this.subOffset)}`);
+    this.toast(t('player.subSync', { v: fmtOffset(this.subOffset) }));
   }
 
   subtitleFailed(): void {
-    this.toast('Gagal memuat subtitle.');
+    this.toast(t('player.subFailed'));
   }
 
   private saveProgress(force: boolean): void {
@@ -387,7 +388,7 @@ export class Player {
       }
     }
     const pct = Math.min(100, Math.round((ahead / 4) * 100));
-    this.q('[data-el="bufpct"]').textContent = `Memuat… ${pct}%`;
+    this.q('[data-el="bufpct"]').textContent = t('player.loading', { pct });
   }
   private updateMute(): void {
     this.q('[data-el="mute"]').innerHTML = this.video.muted || this.video.volume === 0 ? '\u{1F507}' : '\u{1F50A}';
@@ -418,13 +419,13 @@ export class Player {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
       else await this.video.requestPictureInPicture();
     } catch {
-      this.toast('Picture-in-Picture tidak tersedia di sini.');
+      this.toast(t('player.pipUnavailable'));
     }
   }
   private toggleFull(): void {
     const player = this.q('.player') as HTMLElement;
     if (document.fullscreenElement) void document.exitFullscreen();
-    else void player.requestFullscreen().catch(() => this.toast('Layar penuh tidak tersedia.'));
+    else void player.requestFullscreen().catch(() => this.toast(t('player.fsUnavailable')));
   }
 
   // ---------- subtitle menu ----------
@@ -433,11 +434,11 @@ export class Player {
     const subs = this.pb?.subtitles ?? [];
     const item = (id: string, label: string): string =>
       `<button class="player__menu-item${this.activeSub === id || (id === '' && this.activeSub === null) ? ' is-active' : ''}" data-sub="${escapeHtml(id)}">${label}</button>`;
-    const rows = [item('', 'Mati')];
+    const rows = [item('', t('player.subOff'))];
     if (this.localSubName) rows.push(item('local', `&#x1F4C1; ${escapeHtml(this.localSubName)}`));
     for (const s of subs) rows.push(item(s.id, escapeHtml(s.label)));
     if (subs.length === 0 && !this.localSubName) {
-      rows.push(`<div class="player__menu-empty">Tidak ada subtitle online. Muat dari file di bawah.</div>`);
+      rows.push(`<div class="player__menu-empty">${t('player.noSubtitle')}</div>`);
     }
     list.innerHTML = rows.join('');
     list.querySelectorAll('.player__menu-item').forEach((btn) => {
@@ -480,7 +481,7 @@ export class Player {
       if (!sub) return;
       this.activeSub = id;
       this.cues = [];
-      this.toast(`Memuat subtitle "${sub.label}"…`);
+      this.toast(t('player.subLoading', { label: sub.label }));
       this.host.send({ type: 'getSubtitleText', url: sub.url, trackId: id });
     }
     this.renderCue();
@@ -492,7 +493,7 @@ export class Player {
     reader.onload = () => {
       const cues = parseVtt(String(reader.result ?? ''));
       if (cues.length === 0) {
-        this.toast('Subtitle tidak terbaca — coba format .srt atau .vtt.');
+        this.toast(t('player.subUnreadable'));
         return;
       }
       this.localCues = cues;
@@ -502,9 +503,9 @@ export class Player {
       this.renderCue();
       this.buildCcMenu();
       this.q('[data-el="ccmenu"]').setAttribute('hidden', '');
-      this.toast(`Subtitle "${file.name}" dimuat.`);
+      this.toast(t('player.subFileLoaded', { name: file.name }));
     };
-    reader.onerror = () => this.toast('Gagal membaca file subtitle.');
+    reader.onerror = () => this.toast(t('player.subFileFail'));
     reader.readAsText(file);
   }
 

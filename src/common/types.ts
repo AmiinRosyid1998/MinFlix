@@ -47,6 +47,15 @@ export interface CatalogSection {
   items: MetaPreview[];
 }
 
+export interface ContinueItem {
+  id: string;
+  metaType: string;
+  name: string;
+  poster?: string;
+  position: number;
+  duration: number;
+}
+
 export interface SubtitleOption {
   id: string;
   lang: string;
@@ -105,6 +114,7 @@ export type HostMessage =
   | { type: 'streamError'; message: string }
   | { type: 'addons'; items: AddonInfo[] }
   | { type: 'addonResult'; ok: boolean; message: string }
+  | { type: 'continue'; items: ContinueItem[] }
   | { type: 'toast'; message: string }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
@@ -126,6 +136,9 @@ export type ClientMessage =
   | { type: 'addAddonUrl'; url: string }
   | { type: 'removeAddon'; url: string }
   | { type: 'serverAction'; action: 'stop' | 'clearCache' }
+  | { type: 'getContinue' }
+  | { type: 'resume'; id: string }
+  | { type: 'setLang'; lang: 'id' | 'en' }
   | { type: 'retryReencode' }
   | { type: 'seek'; time: number }
   | { type: 'checkServer' }

@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { StreamOption } from '../common/types';
 
 export interface Progress {
   id: string;
@@ -8,9 +9,10 @@ export interface Progress {
   position: number;
   duration: number;
   updatedAt: number;
+  stream?: StreamOption;
 }
 
-const KEY = 'cinedock.progress';
+const KEY = 'minflix.progress';
 const MAX = 50;
 
 /** Continue-watching store: last playback position per item id. */

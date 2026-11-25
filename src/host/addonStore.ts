@@ -16,7 +16,7 @@ export interface InstalledAddon {
   types: string[];
 }
 
-const KEY = 'cinedock.addons';
+const KEY = 'minflix.addons';
 
 /** Stores user-added Stremio addon manifest URLs (stream/subtitle sources). */
 export class AddonStore {

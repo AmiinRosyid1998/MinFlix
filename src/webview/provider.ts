@@ -5,13 +5,14 @@ import { AddonStore } from '../host/addonStore';
 import { ProgressStore } from '../host/progressStore';
 import { Transcoder } from '../host/transcoder';
 import { getText } from '../host/http';
+import { t, setLang } from '../common/i18n';
 import type { HostMessage, ClientMessage, StreamOption, Playback } from '../common/types';
 
 // Reliable public-domain test asset (verified playable in-browser).
 const TEST_STREAM = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
 
 export class CineDockViewProvider implements vscode.WebviewViewProvider {
-  static readonly viewId = 'cinedock.view';
+  static readonly viewId = 'minflix.view';
 
   private view?: vscode.WebviewView;
   private panel?: vscode.WebviewPanel;
@@ -39,7 +40,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.panel = vscode.window.createWebviewPanel(
-      'cinedock.panel',
+      'minflix.panel',
       'MinFlix',
       vscode.ViewColumn.Active,
       this.webviewOptions(),
@@ -90,7 +91,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   }
 
   async playTest(): Promise<void> {
-    await vscode.commands.executeCommand('cinedock.view.focus');
+    await vscode.commands.executeCommand('minflix.view.focus');
     try {
       this.transcoder.stopAll();
       const { url: playlistUrl, duration } = await this.transcoder.start(TEST_STREAM, (p) =>
@@ -181,7 +182,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'retryReencode':
           if (!this.lastResolve) {
-            post({ type: 'streamError', message: 'Tidak ada stream untuk diputar ulang.' });
+            post({ type: 'streamError', message: t('host.noStreamRetry') });
             break;
           }
           this.lastResolve.forceReencode = true;
@@ -208,12 +209,37 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
             fail('subtitle', e);
           }
           break;
-        case 'saveProgress':
+        case 'saveProgress': {
+          const prev = this.progress.get(m.id);
+          const stream = this.lastResolve?.id === m.id ? this.lastResolve.stream : prev?.stream;
           await this.progress.set({
             id: m.id, metaType: m.metaType, name: m.name, poster: m.poster,
-            position: m.position, duration: m.duration, updatedAt: Date.now(),
+            position: m.position, duration: m.duration, updatedAt: Date.now(), stream,
           });
           break;
+        }
+        case 'getContinue':
+          post({
+            type: 'continue',
+            items: this.progress.recent().map((p) => ({
+              id: p.id, metaType: p.metaType, name: p.name, poster: p.poster, position: p.position, duration: p.duration,
+            })),
+          });
+          break;
+        case 'resume': {
+          const p = this.progress.get(m.id);
+          if (!p || !p.stream) {
+            post({ type: 'streamError', message: t('host.resumeFail') });
+            break;
+          }
+          this.lastResolve = { stream: p.stream, metaType: p.metaType, id: p.id, title: p.name, poster: p.poster, forceReencode: false, runtime: p.duration };
+          try {
+            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, false, Math.max(0, Math.floor(p.position - 3))) });
+          } catch (e) {
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
+        }
         case 'addAddon':
           await this.addAddon();
           break;
@@ -226,7 +252,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'addAddonUrl':
           try {
             const a = await this.addons.add(m.url);
-            post({ type: 'addonResult', ok: true, message: `"${a.name}" ditambahkan (${a.resources.join(', ') || 'tanpa resource'})` });
+            post({ type: 'addonResult', ok: true, message: t('host.addonAdded', { name: a.name, res: a.resources.join(', ') || t('host.addonNoRes') }) });
           } catch (e) {
             post({ type: 'addonResult', ok: false, message: e instanceof Error ? e.message : String(e) });
           }
@@ -239,11 +265,14 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'serverAction':
           if (m.action === 'stop') {
             this.server.stop();
-            post({ type: 'toast', message: 'Streaming server dihentikan.' });
+            post({ type: 'toast', message: t('host.serverStopped') });
           } else {
             this.transcoder.stopAll();
-            post({ type: 'toast', message: 'Cache transcode dibersihkan.' });
+            post({ type: 'toast', message: t('host.cacheCleared') });
           }
+          break;
+        case 'setLang':
+          setLang(m.lang);
           break;
         case 'checkServer':
           await this.server.ensureStarted();

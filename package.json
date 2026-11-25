@@ -1,11 +1,19 @@
 {
-  "name": "cinedock",
+  "name": "minflix",
   "displayName": "MinFlix",
   "description": "Watch movies & series with subtitles in a dockable VS Code panel. Compatible with Stremio addons.",
   "version": "0.0.1",
   "publisher": "local-dev",
-  "private": true,
+  "license": "MIT",
   "icon": "media/logo.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AmiinRosyid1998/MinFlix.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AmiinRosyid1998/MinFlix/issues"
+  },
+  "homepage": "https://github.com/AmiinRosyid1998/MinFlix#readme",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -18,51 +26,51 @@
     "viewsContainers": {
       "activitybar": [
         {
-          "id": "cinedock",
+          "id": "minflix",
           "title": "MinFlix",
           "icon": "media/icon.svg"
         }
       ]
     },
     "views": {
-      "cinedock": [
+      "minflix": [
         {
           "type": "webview",
-          "id": "cinedock.view",
+          "id": "minflix.view",
           "name": "Player"
         }
       ]
     },
     "commands": [
       {
-        "command": "cinedock.checkServer",
+        "command": "minflix.checkServer",
         "title": "Start Streaming Server",
         "category": "MinFlix"
       },
       {
-        "command": "cinedock.openInEditor",
+        "command": "minflix.openInEditor",
         "title": "Open Player in Editor",
         "category": "MinFlix",
         "icon": "$(link-external)"
       },
       {
-        "command": "cinedock.refresh",
+        "command": "minflix.refresh",
         "title": "Refresh",
         "category": "MinFlix",
         "icon": "$(refresh)"
       },
       {
-        "command": "cinedock.addAddon",
+        "command": "minflix.addAddon",
         "title": "Add Addon (stream / subtitle)",
         "category": "MinFlix"
       },
       {
-        "command": "cinedock.manageAddons",
+        "command": "minflix.manageAddons",
         "title": "Manage Addons",
         "category": "MinFlix"
       },
       {
-        "command": "cinedock.playTest",
+        "command": "minflix.playTest",
         "title": "Play Test Video",
         "category": "MinFlix"
       }
@@ -70,13 +78,13 @@
     "menus": {
       "view/title": [
         {
-          "command": "cinedock.openInEditor",
-          "when": "view == cinedock.view",
+          "command": "minflix.openInEditor",
+          "when": "view == minflix.view",
           "group": "navigation@1"
         },
         {
-          "command": "cinedock.refresh",
-          "when": "view == cinedock.view",
+          "command": "minflix.refresh",
+          "when": "view == minflix.view",
           "group": "navigation@2"
         }
       ]
@@ -92,6 +100,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.23.0",
     "typescript": "^5.5.0"
   },

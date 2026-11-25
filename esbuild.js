@@ -36,13 +36,13 @@ async function main() {
   if (watch) {
     await host.watch();
     await web.watch();
-    console.log('[cinedock] watching...');
+    console.log('[minflix] watching...');
   } else {
     await host.rebuild();
     await web.rebuild();
     await host.dispose();
     await web.dispose();
-    console.log('[cinedock] build complete.');
+    console.log('[minflix] build complete.');
   }
 }
 

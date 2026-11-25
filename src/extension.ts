@@ -19,12 +19,12 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     { dispose: () => transcoder.dispose() },
-    vscode.commands.registerCommand('cinedock.checkServer', () => server.ensureStarted()),
-    vscode.commands.registerCommand('cinedock.openInEditor', () => provider.openInEditor()),
-    vscode.commands.registerCommand('cinedock.refresh', () => provider.refresh()),
-    vscode.commands.registerCommand('cinedock.addAddon', () => provider.addAddon()),
-    vscode.commands.registerCommand('cinedock.manageAddons', () => provider.manageAddons()),
-    vscode.commands.registerCommand('cinedock.playTest', () => provider.playTest()),
+    vscode.commands.registerCommand('minflix.checkServer', () => server.ensureStarted()),
+    vscode.commands.registerCommand('minflix.openInEditor', () => provider.openInEditor()),
+    vscode.commands.registerCommand('minflix.refresh', () => provider.refresh()),
+    vscode.commands.registerCommand('minflix.addAddon', () => provider.addAddon()),
+    vscode.commands.registerCommand('minflix.manageAddons', () => provider.manageAddons()),
+    vscode.commands.registerCommand('minflix.playTest', () => provider.playTest()),
     server,
   );
 }

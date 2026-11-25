@@ -1,7 +1,13 @@
 .vscode/**
+.git/**
+.claude/**
 src/**
+design/**
 node_modules/**
 esbuild.js
 tsconfig.json
 **/*.map
 .gitignore
+.gitattributes
+package-lock.json
+*.vsix
