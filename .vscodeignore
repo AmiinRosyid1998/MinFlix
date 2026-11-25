@@ -2,6 +2,7 @@
 .git/**
 .claude/**
 src/**
+scripts/**
 design/**
 node_modules/**
 esbuild.js

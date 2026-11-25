@@ -2,7 +2,7 @@
   "name": "minflix",
   "displayName": "MinFlix",
   "description": "Watch movies & series with subtitles in a dockable VS Code panel. Compatible with Stremio addons.",
-  "version": "0.0.1",
+  "version": "0.0.4",
   "publisher": "local-dev",
   "license": "MIT",
   "icon": "media/logo.png",
@@ -95,7 +95,9 @@
     "dev": "node esbuild.js",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc --noEmit",
-    "vscode:prepublish": "npm run build"
+    "vscode:prepublish": "npm run build",
+    "package": "npm run typecheck && npm version patch --no-git-tag-version && vsce package",
+    "install:vsix": "node scripts/install-vsix.js"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
