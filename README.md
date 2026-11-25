@@ -40,7 +40,7 @@ something and get subtitles, add addons in **⚙ → Addon** by pasting their ma
 | Need | Addon | Manifest URL |
 |---|---|---|
 | Subtitles | **OpenSubtitles v3** | `https://opensubtitles-v3.strem.io/manifest.json` |
-| Streams | *(a Stremio-compatible stream addon of your choice)* | *paste its `…/manifest.json`* |
+| Streams | **Torrentio** | `https://torrentio.strem.fun/manifest.json` |
 
 > **Streams are your choice.** MinFlix is a neutral player for an open protocol — which stream
 > addons you install and what content you access is entirely your decision and responsibility.
