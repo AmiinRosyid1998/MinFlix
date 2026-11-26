@@ -79,9 +79,17 @@ stream it *can* play (`-c:v copy` when the video is already H.264, otherwise `li
 
 ## Screenshots
 
+**Movies &amp; series**
+
 | Browse | Detail | Player |
 |:---:|:---:|:---:|
 | ![Browse](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/browse.png) | ![Detail](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/detail.png) | ![Player](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/player.png) |
+
+**YouTube**
+
+| Home | Watch | History |
+|:---:|:---:|:---:|
+| ![YouTube home](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/yt-home.png) | ![YouTube watch](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/yt-watch.png) | ![YouTube history](https://raw.githubusercontent.com/AmiinRosyid1998/minflix-assets/main/screenshots/yt-history.png) |
 
 ## License
 
