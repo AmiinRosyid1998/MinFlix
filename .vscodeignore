@@ -12,4 +12,5 @@ tsconfig.json
 .gitattributes
 PUBLISHING.md
 package-lock.json
+media/screenshots/**
 *.vsix
