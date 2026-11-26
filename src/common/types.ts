@@ -130,6 +130,8 @@ export type HostMessage =
   | { type: 'ytHistory'; items: YtVideo[] }
   | { type: 'ytFrame'; data: string; w: number; h: number; seq: number }
   | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error'; message?: string }
+  | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string }
+  | { type: 'ytQueue'; items: YtVideo[]; current: number }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
 
@@ -161,6 +163,7 @@ export type ClientMessage =
   | { type: 'ytGetRelated'; id: string }
   | { type: 'ytPlay'; id: string }
   | { type: 'ytInput'; input: Record<string, unknown> }
+  | { type: 'ytControl'; cmd: string; arg?: number }
   | { type: 'ytStop' }
   | { type: 'openUrl'; url: string }
   | { type: 'ytAddHistory'; video: YtVideo }

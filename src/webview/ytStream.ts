@@ -16,6 +16,9 @@ export class YtStream {
   private buttons = 0;
   private moveRaf = 0;
   private lastSeq = 0;
+  private interactive = true; // false when docked in the mini-player (clicks expand instead)
+
+  setInteractive(on: boolean): void { this.interactive = on; }
 
   constructor(container: HTMLElement, private readonly onInput: InputFn) {
     this.root = document.createElement('div');
@@ -89,7 +92,7 @@ export class YtStream {
 
   private bind(): void {
     const c = this.canvas;
-    const live = (): boolean => this.hasFrame;
+    const live = (): boolean => this.hasFrame && this.interactive;
 
     c.addEventListener('mousedown', (e) => {
       if (e.button === 2 || !live()) return;

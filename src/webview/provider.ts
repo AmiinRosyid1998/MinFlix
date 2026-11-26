@@ -72,6 +72,15 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       const mirror = new YtMirror(dir, (s) => this.ytChannel.appendLine('[mirror] ' + s));
       mirror.onFrame = (f) => this.post({ type: 'ytFrame', data: f.data, w: f.w, h: f.h, seq: f.seq });
       mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
+      mirror.onPlayerState = (s) => this.post({
+        type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
+        vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '',
+      });
+      mirror.onQueue = (items, current) => this.post({
+        type: 'ytQueue',
+        items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
+        current,
+      });
       this.ytMirror = mirror;
     }
     return this.ytMirror;
@@ -327,6 +336,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'ytInput':
           void this.ytMirror?.input(m.input);
+          break;
+        case 'ytControl':
+          void this.ytMirror?.control(m.cmd, m.arg);
           break;
         case 'ytStop':
           void this.ytMirror?.stop();

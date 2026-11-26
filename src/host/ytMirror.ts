@@ -4,6 +4,7 @@ import type { AddressInfo } from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
 import WebSocket from 'ws';
+import { oembedMeta } from './youtube';
 
 // Mirror a real local Chrome/Edge into the webview. The browser plays YouTube
 // normally (no embed restriction, native codecs, real audio out the speakers);
@@ -36,8 +37,22 @@ export class YtMirror {
 
   onFrame?: (f: MirrorFrame) => void;
   onState?: (s: MirrorState, msg?: string) => void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  onPlayerState?: (s: any) => void;
+  onQueue?: (items: { id: string; title: string; channel: string }[], current: number) => void;
+  private stateTimer?: ReturnType<typeof setInterval>;
+  private queueTimer?: ReturnType<typeof setInterval>;
+  private lastQueueKey = '';
+  private readonly titleCache = new Map<string, { title: string; channel: string }>();
 
   constructor(private readonly storageDir: string, private readonly log: (s: string) => void = () => {}) {}
+
+  /** Drive the embedded player (play/pause/seek/vol/next/prev) via injected JS. */
+  async control(cmd: string, arg?: number): Promise<void> {
+    if (!this.sessionId) return;
+    const a = typeof arg === 'number' ? `,${JSON.stringify(arg)}` : '';
+    await this.cmd('Runtime.evaluate', { expression: `window.__ytCtl&&window.__ytCtl(${JSON.stringify(cmd)}${a})` }, this.sessionId).catch(() => {});
+  }
 
   async play(id: string): Promise<void> {
     this.onState?.('starting');
@@ -57,6 +72,9 @@ export class YtMirror {
       const base = await this.ensureEmbedServer();
       const url = `${base}/?v=${encodeURIComponent(id)}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
+      this.lastQueueKey = '';
+      this.startStatePolling();
+      this.startQueuePolling();
       this.onState?.('live');
     } catch (e) {
       this.log('play error: ' + (e instanceof Error ? e.message : String(e)));
@@ -89,7 +107,65 @@ export class YtMirror {
     } catch { /* input is best-effort */ }
   }
 
+  private startStatePolling(): void {
+    this.stopStatePolling();
+    this.stateTimer = setInterval(() => {
+      if (!this.sessionId) return;
+      this.cmd('Runtime.evaluate', { expression: 'window.__ytState&&window.__ytState()', returnByValue: true }, this.sessionId)
+        .then((r) => {
+          const v = r?.result?.result?.value;
+          if (typeof v === 'string') { try { this.onPlayerState?.(JSON.parse(v)); } catch { /* ignore */ } }
+        })
+        .catch(() => {});
+    }, 500);
+  }
+  private stopStatePolling(): void {
+    if (this.stateTimer) { clearInterval(this.stateTimer); this.stateTimer = undefined; }
+  }
+
+  private startQueuePolling(): void {
+    this.stopQueuePolling();
+    this.queueTimer = setInterval(() => void this.pollQueue(), 2000);
+  }
+  private stopQueuePolling(): void {
+    if (this.queueTimer) { clearInterval(this.queueTimer); this.queueTimer = undefined; }
+  }
+  private async pollQueue(): Promise<void> {
+    if (!this.sessionId || !this.onQueue) return;
+    try {
+      const r = await this.cmd('Runtime.evaluate', { expression: 'window.__ytQueue&&window.__ytQueue()', returnByValue: true }, this.sessionId);
+      const v = r?.result?.result?.value;
+      if (typeof v !== 'string') return;
+      const parsed = JSON.parse(v) as { ids?: string[]; qi?: number };
+      const ids = Array.isArray(parsed.ids) ? parsed.ids.slice(0, 40) : [];
+      const qi = typeof parsed.qi === 'number' ? parsed.qi : 0;
+      if (ids.length === 0) return;
+      const key = ids.join(',') + '|' + qi;
+      if (key === this.lastQueueKey) return;
+      this.lastQueueKey = key;
+      const current = Math.max(0, Math.min(qi, ids.length - 1));
+      // Emit immediately (thumbnails + cached titles), then again once titles load.
+      this.onQueue(this.queueItems(ids), current);
+      await this.fetchTitles(ids);
+      if (this.lastQueueKey === key) this.onQueue(this.queueItems(ids), current);
+    } catch { /* ignore */ }
+  }
+  private queueItems(ids: string[]): { id: string; title: string; channel: string }[] {
+    return ids.map((id) => ({ id, title: this.titleCache.get(id)?.title || '', channel: this.titleCache.get(id)?.channel || '' }));
+  }
+  private async fetchTitles(ids: string[]): Promise<void> {
+    const missing = ids.filter((id) => !this.titleCache.has(id));
+    const CONC = 6;
+    for (let i = 0; i < missing.length; i += CONC) {
+      await Promise.all(missing.slice(i, i + CONC).map(async (id) => {
+        this.titleCache.set(id, await oembedMeta(id));
+      }));
+    }
+  }
+
   async stop(): Promise<void> {
+    this.stopStatePolling();
+    this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
       await this.cmd('Page.stopScreencast', {}, this.sessionId).catch(() => {});
       this.screencasting = false;
@@ -99,6 +175,8 @@ export class YtMirror {
   }
 
   dispose(): void {
+    this.stopStatePolling();
+    this.stopQueuePolling();
     try { this.ws?.close(); } catch { /* ignore */ }
     this.ws = undefined;
     this.sessionId = undefined;
@@ -329,13 +407,41 @@ for($i=0; $i -lt 20; $i++){
 }`;
 
 function embedPage(id: string): string {
-  const src =
-    `https://www.youtube-nocookie.com/embed/${id}` +
-    `?autoplay=1&fs=1&rel=0&modestbranding=1&playsinline=1&list=RD${id}`;
+  // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host
+  // can drive it and read state over CDP: window.__ytCtl(cmd,arg) + __ytState().
   return `<!doctype html><html><head><meta charset="utf-8" />
-<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}iframe{border:0;position:fixed;inset:0;width:100%;height:100%}</style>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#player{position:fixed;inset:0;width:100%;height:100%}</style>
 </head><body>
-<iframe src="${src}" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe>
+<div id="player"></div>
+<script>
+var ID=${JSON.stringify(id)};
+var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',ready:false};
+function onYouTubeIframeAPIReady(){
+  player=new YT.Player('player',{
+    videoId:ID,
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID},
+    events:{
+      onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
+      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);}
+    }
+  });
+}
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}}}catch(_){}},300);
+window.__ytState=function(){return JSON.stringify(S);};
+window.__ytQueue=function(){try{return JSON.stringify({ids:player.getPlaylist()||[],qi:player.getPlaylistIndex()});}catch(_){return '{}';}};
+window.__ytCtl=function(cmd,arg){try{if(!player)return;
+  if(cmd==='play')player.playVideo();
+  else if(cmd==='pause')player.pauseVideo();
+  else if(cmd==='seek')player.seekTo(arg,true);
+  else if(cmd==='rel')player.seekTo((player.getCurrentTime()||0)+arg,true);
+  else if(cmd==='vol'){player.setVolume(arg);if(arg>0&&player.isMuted())player.unMute();}
+  else if(cmd==='mute'){player.isMuted()?player.unMute():player.mute();}
+  else if(cmd==='next')player.nextVideo();
+  else if(cmd==='prev')player.previousVideo();
+  else if(cmd==='at')player.playVideoAt(arg);
+}catch(_){}};
+var t=document.createElement('script');t.src='https://www.youtube.com/iframe_api';document.head.appendChild(t);
+</script>
 </body></html>`;
 }
 

@@ -39,6 +39,26 @@ export async function relatedYouTube(id: string): Promise<YtVideo[]> {
   return vids;
 }
 
+/** Public oEmbed lookup for a video's title + channel (used to label queue IDs). */
+export function oembedMeta(id: string): Promise<{ title: string; channel: string }> {
+  return new Promise((resolve) => {
+    const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${id}`)}`;
+    const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'identity' } }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); resolve({ title: '', channel: '' }); return; }
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c as Buffer));
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          resolve({ title: String(j.title || ''), channel: String(j.author_name || '') });
+        } catch { resolve({ title: '', channel: '' }); }
+      });
+    });
+    req.setTimeout(8_000, () => req.destroy());
+    req.on('error', () => resolve({ title: '', channel: '' }));
+  });
+}
+
 // ---- fetch + extract ----
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));

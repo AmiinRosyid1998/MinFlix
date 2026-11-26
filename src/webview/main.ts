@@ -88,11 +88,86 @@ function openExternal(url: string): void { send({ type: 'openUrl', url }); }
 // Live Chrome-mirror for the current watch screen (managed imperatively so the
 // canvas survives up-next re-renders).
 let ytStream: YtStream | null = null;
-let ytWatchId = '';
-function leaveYtWatch(): void {
-  if (!ytStream && !ytWatchId) return;
+let ytActive = false;              // a mirror session is live (watch screen or minimized)
+let ytPlayingId = '';              // the video actually playing (Mix may auto-advance)
+let ytNowPlaying: YtVideo | null = null;
+let ytSeeking = false;             // user is dragging the seekbar
+let ytListOpen = true;             // up-next panel expanded (open by default)
+let ytLastPaused = true;
+let ytQueueItems: YtVideo[] = [];  // the real Mix queue (from the player)
+let ytQueueCurrent = -1;           // index of the now-playing item
+let ytMiniEl: HTMLElement | null = null;
+let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
+
+function updateMiniVisibility(): void {
+  const onYtWatch = state.section === 'youtube' && state.yt.screen === 'watch';
+  const inFilmPlayer = state.screen === 'player';
+  showMini(ytActive && !onYtWatch && !inFilmPlayer);
+}
+// Called after a content re-render settles: show/hide the mini and animate the
+// player between its old and new rect (stage ⇆ mini, across tabs too).
+function finishYtPlacement(): void {
+  updateMiniVisibility();
+  if (ytFlipFirst && ytStream) flipFrom(ytStream.root, ytFlipFirst);
+  ytFlipFirst = null;
+}
+
+function ensureYtStream(): YtStream {
+  if (!ytStream) ytStream = new YtStream(document.createElement('div'), (evt) => send({ type: 'ytInput', input: evt }));
+  return ytStream;
+}
+function ensureMini(): HTMLElement {
+  if (ytMiniEl) return ytMiniEl;
+  const el = document.createElement('div');
+  el.className = 'ytmini'; el.id = 'ytmini'; el.hidden = true;
+  el.innerHTML = `
+    <button class="ytmini__video" id="ytminivideo" title="${t('yt.expand')}"></button>
+    <button class="ytmini__info" id="ytminiinfo" title="${t('yt.expand')}"><span class="ytmini__title" id="ytminititle"></span></button>
+    <div class="ytmini__ctrls">
+      <button class="ytpbtn" id="ytminipp" title="${t('player.playPause')}">&#x25B6;</button>
+      <button class="ytpbtn" id="ytminiexpand" title="${t('yt.expand')}">&#x2922;</button>
+      <button class="ytpbtn" id="ytminiclose" title="${t('yt.close')}">&#x2715;</button>
+    </div>`;
+  app.append(el);
+  el.querySelector('#ytminivideo')?.addEventListener('click', expandMini);
+  el.querySelector('#ytminiinfo')?.addEventListener('click', expandMini);
+  el.querySelector('#ytminiexpand')?.addEventListener('click', expandMini);
+  el.querySelector('#ytminipp')?.addEventListener('click', () => send({ type: 'ytControl', cmd: ytLastPaused ? 'play' : 'pause' }));
+  el.querySelector('#ytminiclose')?.addEventListener('click', stopYt);
+  ytMiniEl = el;
+  return el;
+}
+function detachPlayerToMini(): void {
+  if (!ytStream) return;
+  ytStream.setInteractive(false);
+  (ensureMini().querySelector('#ytminivideo') as HTMLElement).appendChild(ytStream.root);
+}
+function showMini(show: boolean): void {
+  ensureMini().hidden = !show;
+  app.classList.toggle('has-ytmini', show);
+  if (show) updateMiniTitle();
+}
+function updateMiniTitle(): void {
+  const el = ensureMini().querySelector('#ytminititle'); if (el) el.textContent = ytNowPlaying?.title || '';
+  const pp = ensureMini().querySelector('#ytminipp'); if (pp) pp.innerHTML = ytLastPaused ? '&#x25B6;' : '&#x23F8;';
+}
+function expandMini(): void {
+  if (!ytNowPlaying) return;
+  if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
+  state.yt.current = ytNowPlaying;
+  state.yt.screen = 'watch';
+  renderContent();
+}
+function startPlayback(v: YtVideo): void {
+  ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
+  ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
+  send({ type: 'ytPlay', id: v.id });
+}
+function stopYt(): void {
   ytStream?.destroy(); ytStream = null;
-  ytWatchId = '';
+  ytActive = false; ytPlayingId = ''; ytNowPlaying = null;
+  ytQueueItems = []; ytQueueCurrent = -1;
+  showMini(false);
   send({ type: 'ytStop' });
 }
 
@@ -242,12 +317,20 @@ function setServerDot(server: string): void {
 // ---------- content ----------
 function renderContent(): void {
   const content = app.querySelector('#content') as HTMLElement;
-  // Settings is global (addons, language, server) — reachable from either section.
-  if (state.screen === 'settings') { app.classList.remove('is-player'); content.innerHTML = renderSettings(); wireSettings(content); return; }
-  if (state.section === 'youtube') { app.classList.remove('is-player'); renderYt(content); return; }
-  app.classList.toggle('is-player', state.screen === 'player');
-  if (state.screen === 'player') return; // player manages #content itself
+  // Keep the live YouTube player alive across any #content re-render (it may be
+  // docked in the content's stage); park it in the mini bar before we wipe.
+  ytFlipFirst = ytStream ? ytStream.root.getBoundingClientRect() : null;
+  if (ytStream && content.contains(ytStream.root)) detachPlayerToMini();
 
+  // Settings is global (addons, language, server) — reachable from either section.
+  if (state.screen === 'settings') { app.classList.remove('is-player'); content.innerHTML = renderSettings(); wireSettings(content); finishYtPlacement(); return; }
+  if (state.section === 'youtube') { app.classList.remove('is-player'); renderYt(content); return; } // renderYt → finishYtPlacement
+  app.classList.toggle('is-player', state.screen === 'player');
+  renderFilm(content);
+  finishYtPlacement();
+}
+function renderFilm(content: HTMLElement): void {
+  if (state.screen === 'player') return; // player manages #content itself
   if (state.screen === 'detail') { content.innerHTML = renderDetail(); wireDetail(content); return; }
   const cont = state.screen === 'grid' && state.continue.length > 0 ? continueSection() : '';
   if (state.loading) { content.innerHTML = cont + sectionHead(state.title) + skeletonGrid(); wireContinue(content); return; }
@@ -447,6 +530,7 @@ function showStreams(items: StreamOption[], ctx: PlayCtx): void {
 
 // ---------- player ----------
 function enterPlayer(pb: import('../common/types').Playback): void {
+  if (ytActive) stopYt(); // a Film takes over audio — stop the YouTube mirror
   hideOverlay();
   state.returnScreen = state.screen === 'detail' ? 'detail' : state.browseScreen;
   state.screen = 'player';
@@ -487,7 +571,8 @@ function exitPlayer(): void {
 // ---------- YouTube section ----------
 function switchSection(sec: Section): void {
   if (sec === state.section) return;
-  if (sec !== 'youtube') leaveYtWatch(); // stop the mirror when leaving YouTube
+  // YouTube keeps playing in the mini bar across tabs; it only stops when a Film
+  // actually starts playing (see enterPlayer) or the user closes the mini.
   state.section = sec;
   const search = app.querySelector('#search') as HTMLInputElement;
   search.value = '';
@@ -539,23 +624,55 @@ function openYtWatch(v: YtVideo): void {
   renderContent();
 }
 
+// FLIP: smoothly animate the player rect from where it was to where it lands
+// (stage ⇆ mini) so minimize/expand looks like it shrinks/grows, not a fade.
+function flipFrom(el: HTMLElement, first: DOMRect): void {
+  const last = el.getBoundingClientRect();
+  if (!first.width || !last.width) return;
+  const dx = first.left - last.left, dy = first.top - last.top;
+  const sx = first.width / last.width, sy = first.height / last.height;
+  if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && Math.abs(sx - 1) < 0.02 && Math.abs(sy - 1) < 0.02) return;
+  const parent = el.parentElement;
+  const prevOv = parent?.style.overflow;
+  if (parent) parent.style.overflow = 'visible'; // don't clip during the fly
+  el.style.zIndex = '45';
+  el.style.transformOrigin = 'top left';
+  el.style.transition = 'none';
+  el.style.transform = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+  void el.offsetWidth; // reflow so the start transform sticks
+  el.style.transition = 'transform 300ms cubic-bezier(0.22, 0.61, 0.36, 1)';
+  el.style.transform = 'translate(0px, 0px) scale(1, 1)';
+  const done = (): void => {
+    el.style.transition = ''; el.style.transform = ''; el.style.transformOrigin = ''; el.style.zIndex = '';
+    if (parent) parent.style.overflow = prevOv || '';
+    el.removeEventListener('transitionend', done);
+  };
+  el.addEventListener('transitionend', done);
+  window.setTimeout(done, 420); // fallback if transitionend doesn't fire
+}
+
 function renderYt(content: HTMLElement): void {
   const yt = state.yt;
   updateYtNav();
-  if (yt.screen === 'watch' && yt.current) { mountYtWatch(content, yt); return; }
-  if (ytStream || ytWatchId) leaveYtWatch(); // left the watch screen
-  if (yt.screen === 'history') { content.innerHTML = ytHistoryView(yt); wireYtList(content); return; }
-  const isResults = yt.screen === 'results';
-  const title = isResults ? t('results', { q: yt.query }) : t('yt.trending');
-  if (yt.loading) { content.innerHTML = sectionHead(title) + ytSkeleton(); return; }
-  if (yt.error) { content.innerHTML = sectionHead(title) + ytErrorBox(); wireYtRetry(content); return; }
-  const list = isResults ? yt.results : yt.trending;
-  if (list.length === 0) {
-    content.innerHTML = sectionHead(title) + ytEmptyBox(isResults);
+  // (The live player was already parked in the mini bar by renderContent.)
+  if (yt.screen === 'watch' && yt.current) {
+    buildWatchDom(content, yt); // moves the player from the mini dock into the stage
+    finishYtPlacement();        // grow from mini → stage
     return;
   }
-  content.innerHTML = sectionHead(title, list.length) + ytGrid(list);
-  wireYtList(content);
+  if (yt.screen === 'history') { content.innerHTML = ytHistoryView(yt); wireYtList(content); }
+  else {
+    const isResults = yt.screen === 'results';
+    const title = isResults ? t('results', { q: yt.query }) : t('yt.trending');
+    if (yt.loading) content.innerHTML = sectionHead(title) + ytSkeleton();
+    else if (yt.error) { content.innerHTML = sectionHead(title) + ytErrorBox(); wireYtRetry(content); }
+    else {
+      const list = isResults ? yt.results : yt.trending;
+      if (list.length === 0) content.innerHTML = sectionHead(title) + ytEmptyBox(isResults);
+      else { content.innerHTML = sectionHead(title, list.length) + ytGrid(list); wireYtList(content); }
+    }
+  }
+  finishYtPlacement();          // shrink from stage → mini (or stay docked)
 }
 function updateYtNav(): void {
   const nav = app.querySelector('#ytnav');
@@ -593,45 +710,173 @@ function ytRow(v: YtVideo, i = 0): string {
       </span>
     </button>`;
 }
-function upNextHtml(yt: YtState): string {
+function ytQueueRow(v: YtVideo, idx: number, current: number): string {
+  const now = idx === current;
+  return `
+    <button class="ytrow ytqrow ${now ? 'is-playing' : ''}" data-qi="${idx}" data-ytid="${esc(v.id)}" title="${esc(v.title)}">
+      <span class="ytrow__thumb" style="background:${fallbackBg(v.title || v.id)}">
+        <img class="ytrow__img" loading="lazy" src="${ytThumb(v.id)}" alt="" />
+        ${now ? '<span class="ytqrow__now">&#x25B6;</span>' : ''}
+      </span>
+      <span class="ytrow__body">
+        <span class="ytrow__title">${esc(v.title || '…')}</span>
+        ${v.channel ? `<span class="ytrow__ch">${esc(v.channel)}</span>` : ''}
+      </span>
+    </button>`;
+}
+// The list shows the real player queue once it arrives; related videos stand in
+// until then.
+function listBodyHtml(yt: YtState): string {
+  if (ytQueueItems.length) return ytQueueItems.map((v, i) => ytQueueRow(v, i, ytQueueCurrent)).join('');
   return !yt.upNextDone
     ? ytRowSkeleton()
     : yt.upNext.length
       ? yt.upNext.map((x, i) => ytRow(x, i)).join('')
       : `<div class="ytup__empty">${t('state.noResult')}</div>`;
 }
-function mountYtWatch(content: HTMLElement, yt: YtState): void {
+function refreshYtList(): void {
+  const up = app.querySelector('#ytup') as HTMLElement | null;
+  if (!up) return;
+  up.innerHTML = listBodyHtml(state.yt);
+  const content = app.querySelector('#content') as HTMLElement;
+  wireYtList(content);
+  const playing = up.querySelector('.is-playing');
+  if (playing) playing.scrollIntoView({ block: 'nearest' });
+}
+function ytControlBar(): string {
+  const skip = (id: string, glyph: string, n: string, title: string): string =>
+    `<button class="ytpbtn ytpbtn--skip" id="${id}" title="${title}"><span>${glyph}</span><i>${n}</i></button>`;
+  return `
+    <div class="ytbar">
+      <div class="ytbar__seekrow">
+        <input type="range" class="ytbar__seek" id="ytseek" min="0" max="100" value="0" step="1" />
+        <span class="ytbar__time" id="yttime">0:00 / 0:00</span>
+      </div>
+      <div class="ytbar__btnrow">
+        <div class="ytbar__grp">
+          <button class="ytpbtn" id="ytprev" title="${t('yt.prev')}">&#x23EE;</button>
+          ${skip('ytback10', '&#x21BA;', '10', t('player.back10'))}
+          <button class="ytpbtn ytpbtn--play" id="ytpp" title="${t('player.playPause')}">&#x25B6;</button>
+          ${skip('ytfwd10', '&#x21BB;', '10', t('player.fwd10'))}
+          <button class="ytpbtn" id="ytnext" title="${t('yt.next')}">&#x23ED;</button>
+        </div>
+        <div class="ytbar__grp">
+          <button class="ytpbtn" id="ytmute" title="${t('player.mute')}">&#x1F509;</button>
+          <input type="range" class="ytbar__vol" id="ytvol" min="0" max="100" value="100" />
+          <button class="ytpbtn" id="ytfs" title="${t('player.fullscreen')}">&#x26F6;</button>
+        </div>
+      </div>
+    </div>`;
+}
+function buildWatchDom(content: HTMLElement, yt: YtState): void {
   const v = yt.current as YtVideo;
-  // Same video already mounted → only refresh the up-next list; keep the canvas.
-  if (ytWatchId === v.id && content.querySelector('.ytstage')) {
-    const up = content.querySelector('#ytup');
-    if (up) { up.innerHTML = upNextHtml(yt); wireYtList(content); }
-    return;
-  }
-  leaveYtWatch();
+  ytSeeking = false;
   content.innerHTML = `
     <button class="backbtn" id="ytback">&#x2190; ${t('nav.back')}</button>
     <div class="ytstage" id="ytstage">
       <div class="ytmirror__status" id="ytstatus"><div class="spin"></div><span>${t('yt.mirrorStart')}</span></div>
     </div>
-    <h1 class="ytwatch__title">${esc(v.title)}</h1>
-    ${v.channel ? `<div class="ytwatch__sub"><span class="ytwatch__ch">${esc(v.channel)}</span></div>` : ''}
-    <div class="ytwatch__note">&#x2139;&#xFE0F; ${t('yt.mirrorNote')} <a class="ytwatch__ext" id="ytext">${t('yt.openExternal')} &#x2197;</a></div>
-    <h2 class="section__title">${t('yt.upnext')}</h2>
-    <div class="ytup" id="ytup">${upNextHtml(yt)}</div>`;
+    ${ytControlBar()}
+    <h1 class="ytwatch__title" id="ytwtitle">${esc(ytNowPlaying && ytPlayingId === v.id ? ytNowPlaying.title : v.title)}</h1>
+    <div class="ytwatch__sub">
+      ${v.channel ? `<span class="ytwatch__ch">${esc(v.channel)}</span>` : ''}
+      <a class="ytwatch__ext" id="ytext">${t('yt.openExternal')} &#x2197;</a>
+    </div>
+    <div class="ytplaylist">
+      <button class="ytplaylist__head" id="ytplhead" aria-expanded="${ytListOpen}">
+        <span>&#x1F501; ${t('yt.upnext')}</span>
+        <span class="ytplaylist__chev ${ytListOpen ? 'is-open' : ''}">&#x25BE;</span>
+      </button>
+      <div class="ytup" id="ytup" ${ytListOpen ? '' : 'hidden'}>${listBodyHtml(yt)}</div>
+    </div>`;
 
   const stage = content.querySelector('#ytstage') as HTMLElement;
-  ytStream = new YtStream(stage, (evt) => send({ type: 'ytInput', input: evt }));
-  ytWatchId = v.id;
+  const stream = ensureYtStream();
+  stream.setInteractive(true);
+  stage.appendChild(stream.root); // move the player from the mini dock into the stage
+  showMini(false);
+  // Expanding an already-playing video: it's live, so hide the "connecting" overlay.
+  if (ytActive && ytPlayingId === v.id) (content.querySelector('#ytstatus') as HTMLElement).hidden = true;
 
   content.querySelector('#ytback')?.addEventListener('click', () => {
     state.yt.screen = state.yt.returnScreen;
     if (state.yt.screen === 'home' && state.yt.trending.length === 0) enterYtHome();
     renderContent();
   });
-  content.querySelector('#ytext')?.addEventListener('click', () => openExternal(ytWatchUrl(v.id)));
+  content.querySelector('#ytext')?.addEventListener('click', () => openExternal(ytWatchUrl(ytPlayingId || v.id)));
+  wireYtControls(content, stage);
   wireYtList(content);
-  send({ type: 'ytPlay', id: v.id });
+  if (v.id !== ytPlayingId) startPlayback(v);
+}
+function wireYtControls(content: HTMLElement, stage: HTMLElement): void {
+  const ctl = (cmd: string, arg?: number): void => send({ type: 'ytControl', cmd, arg });
+  content.querySelector('#ytpp')?.addEventListener('click', () => ctl(ytLastPaused ? 'play' : 'pause'));
+  content.querySelector('#ytprev')?.addEventListener('click', () => ctl('prev'));
+  content.querySelector('#ytnext')?.addEventListener('click', () => ctl('next'));
+  content.querySelector('#ytback10')?.addEventListener('click', () => ctl('rel', -10));
+  content.querySelector('#ytfwd10')?.addEventListener('click', () => ctl('rel', 10));
+  content.querySelector('#ytmute')?.addEventListener('click', () => ctl('mute'));
+  const seek = content.querySelector('#ytseek') as HTMLInputElement;
+  seek?.addEventListener('input', () => {
+    ytSeeking = true;
+    const time = content.querySelector('#yttime'); const d = Number(seek.max);
+    if (time) time.textContent = `${fmtTime(Number(seek.value))} / ${fmtTime(d)}`;
+  });
+  seek?.addEventListener('change', () => { ctl('seek', Number(seek.value)); ytSeeking = false; });
+  const vol = content.querySelector('#ytvol') as HTMLInputElement;
+  vol?.addEventListener('input', () => ctl('vol', Number(vol.value)));
+  content.querySelector('#ytfs')?.addEventListener('click', () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void stage.requestFullscreen?.();
+  });
+  content.querySelector('#ytplhead')?.addEventListener('click', () => {
+    ytListOpen = !ytListOpen;
+    const list = content.querySelector('#ytup') as HTMLElement;
+    const chev = content.querySelector('.ytplaylist__chev') as HTMLElement;
+    const head = content.querySelector('#ytplhead') as HTMLElement;
+    if (list) list.hidden = !ytListOpen;
+    chev?.classList.toggle('is-open', ytListOpen);
+    head?.setAttribute('aria-expanded', String(ytListOpen));
+  });
+}
+function fmtTime(sec: number): string {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+  return (h > 0 ? `${h}:` : '') + `${mm}:${String(s).padStart(2, '0')}`;
+}
+function highlightCurrent(): void {
+  if (ytQueueItems.length) return; // the real queue drives its own highlight
+  app.querySelectorAll('.ytup .ytrow').forEach((el) =>
+    el.classList.toggle('is-playing', (el as HTMLElement).dataset.ytid === ytPlayingId));
+}
+function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string }): void {
+  if (!ytActive) return;
+  ytLastPaused = s.paused;
+  // Control-bar DOM only exists on the full watch screen.
+  const seek = app.querySelector('#ytseek') as HTMLInputElement | null;
+  if (seek) {
+    if (!ytSeeking && s.d > 0) {
+      seek.max = String(Math.max(1, Math.floor(s.d)));
+      seek.value = String(Math.floor(s.t));
+      seek.style.setProperty('--pct', `${Math.min(100, (s.t / s.d) * 100)}%`);
+    }
+    const time = app.querySelector('#yttime'); if (time) time.textContent = `${fmtTime(s.t)} / ${fmtTime(s.d)}`;
+    const pp = app.querySelector('#ytpp'); if (pp) pp.innerHTML = s.paused ? '&#x25B6;' : '&#x23F8;';
+    const vol = app.querySelector('#ytvol') as HTMLInputElement | null;
+    if (vol && document.activeElement !== vol) vol.value = String(s.muted ? 0 : Math.round(s.vol));
+    const mute = app.querySelector('#ytmute'); if (mute) mute.innerHTML = (s.muted || s.vol === 0) ? '&#x1F507;' : '&#x1F509;';
+  }
+  // Mix auto-advanced to a new video → update title, history, highlight, mini.
+  if (s.vid && s.vid !== ytPlayingId) {
+    ytPlayingId = s.vid;
+    ytNowPlaying = { id: s.vid, title: s.title || ytNowPlaying?.title || '', channel: '', duration: '' };
+    const h = app.querySelector('#ytwtitle'); if (h && s.title) h.textContent = s.title;
+    if (s.title) send({ type: 'ytAddHistory', video: ytNowPlaying });
+    const qi = ytQueueItems.findIndex((x) => x.id === s.vid);
+    if (qi >= 0) { ytQueueCurrent = qi; refreshYtList(); } else highlightCurrent();
+  }
+  if (ytMiniEl && !ytMiniEl.hidden) updateMiniTitle();
 }
 function updateMirrorStatus(stateName: string, message?: string): void {
   const el = app.querySelector('#ytstatus') as HTMLElement | null;
@@ -654,12 +899,14 @@ function ytHistoryView(yt: YtState): string {
 }
 function wireYtList(root: HTMLElement): void {
   root.querySelectorAll('.ytcard, .ytrow').forEach((el) => {
-    const open = (): void => {
+    const act = (): void => {
+      const qi = (el as HTMLElement).dataset.qi;
+      if (qi !== undefined) { send({ type: 'ytControl', cmd: 'at', arg: Number(qi) }); return; } // queue row → jump
       const id = (el as HTMLElement).dataset.ytid as string;
       openYtWatch(ytById.get(id) ?? { id, title: (el as HTMLElement).title, channel: '', duration: '' });
     };
-    el.addEventListener('click', open);
-    el.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter' || (e as KeyboardEvent).key === ' ') { e.preventDefault(); open(); } });
+    el.addEventListener('click', act);
+    el.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter' || (e as KeyboardEvent).key === ' ') { e.preventDefault(); act(); } });
   });
   root.querySelector('#ytclear')?.addEventListener('click', () => { send({ type: 'ytClearHistory' }); showToast(t('yt.history.cleared')); });
   imgFallback(root);
@@ -928,6 +1175,14 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       break;
     case 'ytMirror':
       updateMirrorStatus(msg.state, msg.message);
+      break;
+    case 'ytPlayerState':
+      updatePlayerUI(msg);
+      break;
+    case 'ytQueue':
+      ytQueueItems = msg.items; ytQueueCurrent = msg.current;
+      if (msg.items.length) { indexYt(msg.items); }
+      if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
       break;
     case 'toast': showToast(msg.message); break;
     case 'streamError': hideOverlay(); closeModal(); if (player) player.streamError(msg.message); else openModal(`<div class="picker"><div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">${t('play.failed')}</div><div class="state__sub">${esc(msg.message)}</div></div></div>`); break;
