@@ -2,7 +2,7 @@
   "name": "minflix",
   "displayName": "MinFlix",
   "description": "Watch movies & series with subtitles in a dockable VS Code panel. Compatible with Stremio addons.",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "publisher": "amiinrosyid",
   "license": "MIT",
   "icon": "media/logo.png",
