@@ -21,7 +21,9 @@ async function main() {
     outfile: 'dist/extension.js',
     platform: 'node',
     format: 'cjs',
-    external: ['vscode'],
+    // ws pulls in two OPTIONAL native speedups; they're wrapped in try/catch at
+    // runtime, so leave the requires unresolved rather than bundling them.
+    external: ['vscode', 'bufferutil', 'utf-8-validate'],
   });
 
   // 2) Webview UI (browser). Importing styles.css emits dist/webview.css.

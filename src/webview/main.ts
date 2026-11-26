@@ -1,7 +1,8 @@
 import './styles.css';
 import { Player } from './player';
+import { YtStream } from './ytStream';
 import { t, setLang, LANGS, LANG_LABEL, type Lang } from '../common/i18n';
-import type { MetaPreview, MetaDetail, Video, HostMessage, StreamOption, AddonInfo, ContinueItem } from '../common/types';
+import type { MetaPreview, MetaDetail, Video, HostMessage, StreamOption, AddonInfo, ContinueItem, YtVideo } from '../common/types';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: unknown): void;
@@ -18,12 +19,29 @@ function typeLabel(ct: string): string { return t(`type.${ct}`); }
 function serverLabel(s: string): string { return t(`srv.${s}`); }
 
 type Screen = 'grid' | 'search' | 'detail' | 'player' | 'settings';
+type Section = 'film' | 'youtube';
+type YtScreen = 'home' | 'results' | 'history' | 'watch';
 type SubSize = 'kecil' | 'sedang' | 'besar';
 const SUB_SCALE: Record<SubSize, number> = { kecil: 0.82, sedang: 1, besar: 1.3 };
 
 interface PlayCtx { metaType: string; id: string; title: string; poster?: string; runtime?: number; }
 
+interface YtState {
+  screen: YtScreen;
+  returnScreen: YtScreen;
+  query: string;
+  results: YtVideo[];
+  trending: YtVideo[];
+  history: YtVideo[];
+  current: YtVideo | null;
+  upNext: YtVideo[];
+  upNextDone: boolean;
+  loading: boolean;
+  error: boolean;
+}
+
 interface State {
+  section: Section;
   screen: Screen;
   browseScreen: 'grid' | 'search';
   returnScreen: Screen;
@@ -43,15 +61,40 @@ interface State {
   subSize: SubSize;
   continue: ContinueItem[];
   lang: Lang;
+  yt: YtState;
 }
 
 const state: State = {
+  section: 'film',
   screen: 'grid', browseScreen: 'grid', returnScreen: 'detail',
   catalogType: 'movie', catalogId: 'top', query: '',
   items: [], title: '', loading: true, error: null,
   detail: null, detailLoading: false, detailSeason: 1, server: 'idle', playCtx: null,
   addons: [], subSize: 'sedang', continue: [], lang: 'id',
+  yt: {
+    screen: 'home', returnScreen: 'home', query: '',
+    results: [], trending: [], history: [], current: null, upNext: [], upNextDone: false,
+    loading: false, error: false,
+  },
 };
+
+// Lookup so clicking a video anywhere (grid, up-next, history) resolves its full
+// data without re-fetching. Filled whenever a list arrives.
+const ytById = new Map<string, YtVideo>();
+function indexYt(list: YtVideo[]): void { for (const v of list) ytById.set(v.id, v); }
+function ytWatchUrl(id: string): string { return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`; }
+function openExternal(url: string): void { send({ type: 'openUrl', url }); }
+
+// Live Chrome-mirror for the current watch screen (managed imperatively so the
+// canvas survives up-next re-renders).
+let ytStream: YtStream | null = null;
+let ytWatchId = '';
+function leaveYtWatch(): void {
+  if (!ytStream && !ytWatchId) return;
+  ytStream?.destroy(); ytStream = null;
+  ytWatchId = '';
+  send({ type: 'ytStop' });
+}
 
 let player: Player | null = null;
 
@@ -124,15 +167,23 @@ function mountShell(): void {
         <button class="iconbtn" id="popout" title="${t('top.popout')}">&#x2197;</button>
       </div>
     </header>
+    <nav class="sectiontabs" id="sectiontabs">
+      <button class="sectiontab ${state.section === 'film' ? 'is-active' : ''}" data-section="film"><span class="sectiontab__ic">&#x1F3AC;</span>${t('sec.film')}</button>
+      <button class="sectiontab ${state.section === 'youtube' ? 'is-active' : ''}" data-section="youtube"><span class="sectiontab__ic sectiontab__ic--yt">&#x25B6;</span>${t('sec.youtube')}</button>
+    </nav>
     <div class="searchbar">
       <span class="searchbar__icon">&#x1F50D;</span>
-      <input id="search" type="search" placeholder="${t('search.placeholder')}" autocomplete="off" />
+      <input id="search" type="search" placeholder="${state.section === 'youtube' ? t('yt.search') : t('search.placeholder')}" autocomplete="off" />
     </div>
-    <div class="controls">
+    <div class="controls" id="filmcontrols" ${state.section === 'youtube' ? 'hidden' : ''}>
       <div class="segment" id="segment">${seg('movie')}${seg('series')}</div>
       <select class="select" id="catalog">
         ${CATALOG_IDS.map((id) => `<option value="${id}" ${state.catalogId === id ? 'selected' : ''}>${esc(catalogLabel(id))}</option>`).join('')}
       </select>
+    </div>
+    <div class="ytnav" id="ytnav" ${state.section === 'youtube' ? '' : 'hidden'}>
+      <button class="ytnav__btn" data-ytnav="home">&#x1F3E0; ${t('yt.nav.home')}</button>
+      <button class="ytnav__btn" data-ytnav="history">&#x1F550; ${t('yt.nav.history')}</button>
     </div>
     <main id="content" class="content"></main>
     <div id="modal" class="modal" hidden></div>
@@ -147,13 +198,24 @@ function mountShell(): void {
   `;
 
   const search = app.querySelector('#search') as HTMLInputElement;
-  const debounced = debounce(() => runSearch(search.value), 420);
+  // Film searches as you type; YouTube only on Enter/submit (keyless scrape is a
+  // network round-trip, so don't fire it on every keystroke).
+  const debounced = debounce(() => { if (state.section === 'film') runSearch(search.value); }, 420);
   search.addEventListener('input', debounced);
-  search.addEventListener('search', () => runSearch(search.value));
+  search.addEventListener('search', () => { if (state.section === 'youtube') runYtSearch(search.value); else runSearch(search.value); });
 
-  app.querySelector('#brand')?.addEventListener('click', () => { search.value = ''; state.query = ''; loadCatalog(); });
+  app.querySelector('#brand')?.addEventListener('click', () => { search.value = ''; goFilmHome(); });
   app.querySelector('#popout')?.addEventListener('click', () => send({ type: 'openInEditor' }));
   app.querySelector('#settings')?.addEventListener('click', openSettings);
+
+  app.querySelector('#sectiontabs')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest('.sectiontab') as HTMLElement | null;
+    if (btn) switchSection(btn.dataset.section as Section);
+  });
+  app.querySelector('#ytnav')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest('.ytnav__btn') as HTMLElement | null;
+    if (btn) switchYtNav(btn.dataset.ytnav as 'home' | 'history');
+  });
 
   app.querySelector('#segment')?.addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement).closest('.segment__btn') as HTMLElement | null;
@@ -180,10 +242,12 @@ function setServerDot(server: string): void {
 // ---------- content ----------
 function renderContent(): void {
   const content = app.querySelector('#content') as HTMLElement;
+  // Settings is global (addons, language, server) — reachable from either section.
+  if (state.screen === 'settings') { app.classList.remove('is-player'); content.innerHTML = renderSettings(); wireSettings(content); return; }
+  if (state.section === 'youtube') { app.classList.remove('is-player'); renderYt(content); return; }
   app.classList.toggle('is-player', state.screen === 'player');
   if (state.screen === 'player') return; // player manages #content itself
 
-  if (state.screen === 'settings') { content.innerHTML = renderSettings(); wireSettings(content); return; }
   if (state.screen === 'detail') { content.innerHTML = renderDetail(); wireDetail(content); return; }
   const cont = state.screen === 'grid' && state.continue.length > 0 ? continueSection() : '';
   if (state.loading) { content.innerHTML = cont + sectionHead(state.title) + skeletonGrid(); wireContinue(content); return; }
@@ -420,6 +484,209 @@ function exitPlayer(): void {
   send({ type: 'getContinue' }); // progress may have changed
 }
 
+// ---------- YouTube section ----------
+function switchSection(sec: Section): void {
+  if (sec === state.section) return;
+  if (sec !== 'youtube') leaveYtWatch(); // stop the mirror when leaving YouTube
+  state.section = sec;
+  const search = app.querySelector('#search') as HTMLInputElement;
+  search.value = '';
+  app.querySelectorAll('.sectiontab').forEach((b) => b.classList.toggle('is-active', (b as HTMLElement).dataset.section === sec));
+  (app.querySelector('#filmcontrols') as HTMLElement).hidden = sec === 'youtube';
+  (app.querySelector('#ytnav') as HTMLElement).hidden = sec !== 'youtube';
+  search.placeholder = sec === 'youtube' ? t('yt.search') : t('search.placeholder');
+  if (sec === 'youtube') enterYtHome();
+  renderContent();
+}
+function goFilmHome(): void {
+  if (state.section !== 'youtube') { state.query = ''; loadCatalog(); return; }
+  switchSection('film');
+  state.query = ''; loadCatalog();
+}
+function switchYtNav(tab: 'home' | 'history'): void {
+  if (tab === 'home') { enterYtHome(); }
+  else { state.yt.screen = 'history'; send({ type: 'ytGetHistory' }); }
+  renderContent();
+}
+function enterYtHome(): void {
+  state.yt.screen = 'home';
+  if (state.yt.trending.length === 0) { state.yt.loading = true; state.yt.error = false; send({ type: 'ytGetTrending' }); }
+  send({ type: 'ytGetHistory' });
+}
+function parseYtId(s: string): string | null {
+  const m = s.match(/(?:youtu\.be\/|[?&]v=|\/embed\/|\/shorts\/|\/live\/)([A-Za-z0-9_-]{11})/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  return null;
+}
+function runYtSearch(raw: string): void {
+  const q = raw.trim();
+  if (!q) { enterYtHome(); renderContent(); return; }
+  const id = parseYtId(q);
+  if (id) { openYtWatch(ytById.get(id) ?? { id, title: q, channel: '', duration: '' }); return; }
+  state.yt.screen = 'results'; state.yt.query = q; state.yt.loading = true; state.yt.error = false;
+  renderContent();
+  send({ type: 'ytSearch', query: q });
+}
+function openYtWatch(v: YtVideo): void {
+  if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
+  state.yt.current = v;
+  state.yt.upNext = []; state.yt.upNextDone = false;
+  state.yt.screen = 'watch';
+  ytById.set(v.id, v);
+  send({ type: 'ytAddHistory', video: v });
+  send({ type: 'ytGetRelated', id: v.id });
+  renderContent();
+}
+
+function renderYt(content: HTMLElement): void {
+  const yt = state.yt;
+  updateYtNav();
+  if (yt.screen === 'watch' && yt.current) { mountYtWatch(content, yt); return; }
+  if (ytStream || ytWatchId) leaveYtWatch(); // left the watch screen
+  if (yt.screen === 'history') { content.innerHTML = ytHistoryView(yt); wireYtList(content); return; }
+  const isResults = yt.screen === 'results';
+  const title = isResults ? t('results', { q: yt.query }) : t('yt.trending');
+  if (yt.loading) { content.innerHTML = sectionHead(title) + ytSkeleton(); return; }
+  if (yt.error) { content.innerHTML = sectionHead(title) + ytErrorBox(); wireYtRetry(content); return; }
+  const list = isResults ? yt.results : yt.trending;
+  if (list.length === 0) {
+    content.innerHTML = sectionHead(title) + ytEmptyBox(isResults);
+    return;
+  }
+  content.innerHTML = sectionHead(title, list.length) + ytGrid(list);
+  wireYtList(content);
+}
+function updateYtNav(): void {
+  const nav = app.querySelector('#ytnav');
+  if (!nav) return;
+  const homeActive = state.yt.screen === 'home' || state.yt.screen === 'results';
+  nav.querySelectorAll('.ytnav__btn').forEach((b) => {
+    const tab = (b as HTMLElement).dataset.ytnav;
+    b.classList.toggle('is-active', tab === 'home' ? homeActive : state.yt.screen === 'history');
+  });
+}
+function ytThumb(id: string): string { return `https://i.ytimg.com/vi/${encodeURIComponent(id)}/mqdefault.jpg`; }
+function ytGrid(list: YtVideo[]): string { return `<div class="ytgrid">${list.map((v, i) => ytCard(v, i)).join('')}</div>`; }
+function ytCard(v: YtVideo, i = 0): string {
+  return `
+    <article class="ytcard" role="button" tabindex="0" data-ytid="${esc(v.id)}" style="animation-delay:${Math.min(i, 16) * 26}ms" title="${esc(v.title)}">
+      <div class="ytcard__thumb" style="background:${fallbackBg(v.title)}">
+        <img class="ytcard__img" loading="lazy" src="${ytThumb(v.id)}" alt="" />
+        <span class="ytcard__play">&#x25B6;</span>
+        ${v.duration ? `<span class="ytcard__dur">${esc(v.duration)}</span>` : ''}
+      </div>
+      <div class="ytcard__title">${esc(v.title)}</div>
+      ${v.channel ? `<div class="ytcard__meta">${esc(v.channel)}</div>` : ''}
+    </article>`;
+}
+function ytRow(v: YtVideo, i = 0): string {
+  return `
+    <button class="ytrow" data-ytid="${esc(v.id)}" style="animation-delay:${Math.min(i, 12) * 22}ms" title="${esc(v.title)}">
+      <span class="ytrow__thumb" style="background:${fallbackBg(v.title)}">
+        <img class="ytrow__img" loading="lazy" src="${ytThumb(v.id)}" alt="" />
+        ${v.duration ? `<span class="ytrow__dur">${esc(v.duration)}</span>` : ''}
+      </span>
+      <span class="ytrow__body">
+        <span class="ytrow__title">${esc(v.title)}</span>
+        ${v.channel ? `<span class="ytrow__ch">${esc(v.channel)}</span>` : ''}
+      </span>
+    </button>`;
+}
+function upNextHtml(yt: YtState): string {
+  return !yt.upNextDone
+    ? ytRowSkeleton()
+    : yt.upNext.length
+      ? yt.upNext.map((x, i) => ytRow(x, i)).join('')
+      : `<div class="ytup__empty">${t('state.noResult')}</div>`;
+}
+function mountYtWatch(content: HTMLElement, yt: YtState): void {
+  const v = yt.current as YtVideo;
+  // Same video already mounted → only refresh the up-next list; keep the canvas.
+  if (ytWatchId === v.id && content.querySelector('.ytstage')) {
+    const up = content.querySelector('#ytup');
+    if (up) { up.innerHTML = upNextHtml(yt); wireYtList(content); }
+    return;
+  }
+  leaveYtWatch();
+  content.innerHTML = `
+    <button class="backbtn" id="ytback">&#x2190; ${t('nav.back')}</button>
+    <div class="ytstage" id="ytstage">
+      <div class="ytmirror__status" id="ytstatus"><div class="spin"></div><span>${t('yt.mirrorStart')}</span></div>
+    </div>
+    <h1 class="ytwatch__title">${esc(v.title)}</h1>
+    ${v.channel ? `<div class="ytwatch__sub"><span class="ytwatch__ch">${esc(v.channel)}</span></div>` : ''}
+    <div class="ytwatch__note">&#x2139;&#xFE0F; ${t('yt.mirrorNote')} <a class="ytwatch__ext" id="ytext">${t('yt.openExternal')} &#x2197;</a></div>
+    <h2 class="section__title">${t('yt.upnext')}</h2>
+    <div class="ytup" id="ytup">${upNextHtml(yt)}</div>`;
+
+  const stage = content.querySelector('#ytstage') as HTMLElement;
+  ytStream = new YtStream(stage, (evt) => send({ type: 'ytInput', input: evt }));
+  ytWatchId = v.id;
+
+  content.querySelector('#ytback')?.addEventListener('click', () => {
+    state.yt.screen = state.yt.returnScreen;
+    if (state.yt.screen === 'home' && state.yt.trending.length === 0) enterYtHome();
+    renderContent();
+  });
+  content.querySelector('#ytext')?.addEventListener('click', () => openExternal(ytWatchUrl(v.id)));
+  wireYtList(content);
+  send({ type: 'ytPlay', id: v.id });
+}
+function updateMirrorStatus(stateName: string, message?: string): void {
+  const el = app.querySelector('#ytstatus') as HTMLElement | null;
+  if (!el) return;
+  if (stateName === 'live') { el.hidden = true; return; }
+  el.hidden = false;
+  const msg = stateName === 'nobrowser' ? t('yt.mirrorNoBrowser')
+    : stateName === 'error' ? `${t('yt.mirrorError')}${message ? ` (${message})` : ''}`
+    : t('yt.mirrorStart');
+  const spin = stateName === 'starting';
+  el.innerHTML = `${spin ? '<div class="spin"></div>' : '<div class="state__icon">&#x26A0;</div>'}<span>${esc(msg)}</span>${stateName !== 'starting' && state.yt.current ? `<button class="btn" id="ytstatusext">${t('yt.openExternal')} &#x2197;</button>` : ''}`;
+  el.querySelector('#ytstatusext')?.addEventListener('click', () => { if (state.yt.current) openExternal(ytWatchUrl(state.yt.current.id)); });
+}
+function ytHistoryView(yt: YtState): string {
+  const head = `<div class="ythist__head"><h2 class="section__title">${t('yt.history.title')}</h2>${yt.history.length ? `<button class="ythist__clear" id="ytclear">${t('yt.history.clear')}</button>` : ''}</div>`;
+  if (yt.history.length === 0) {
+    return head + `<div class="state"><div class="state__icon">&#x1F550;</div><div class="state__title">${t('yt.history.empty')}</div></div>`;
+  }
+  return head + ytGrid(yt.history);
+}
+function wireYtList(root: HTMLElement): void {
+  root.querySelectorAll('.ytcard, .ytrow').forEach((el) => {
+    const open = (): void => {
+      const id = (el as HTMLElement).dataset.ytid as string;
+      openYtWatch(ytById.get(id) ?? { id, title: (el as HTMLElement).title, channel: '', duration: '' });
+    };
+    el.addEventListener('click', open);
+    el.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter' || (e as KeyboardEvent).key === ' ') { e.preventDefault(); open(); } });
+  });
+  root.querySelector('#ytclear')?.addEventListener('click', () => { send({ type: 'ytClearHistory' }); showToast(t('yt.history.cleared')); });
+  imgFallback(root);
+}
+function ytErrorBox(): string {
+  return `<div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">${t('yt.failed')}</div><button class="btn" id="ytretry">${t('state.retry')}</button></div>`;
+}
+function wireYtRetry(root: HTMLElement): void {
+  root.querySelector('#ytretry')?.addEventListener('click', () => {
+    if (state.yt.screen === 'results') runYtSearch(state.yt.query);
+    else { state.yt.loading = true; state.yt.error = false; renderContent(); send({ type: 'ytGetTrending' }); }
+  });
+}
+function ytEmptyBox(isResults: boolean): string {
+  const sub = isResults ? t('yt.emptySub') : t('yt.homeHint');
+  const link = isResults && state.yt.query
+    ? `<a class="btn" style="text-decoration:none" href="https://www.youtube.com/results?search_query=${encodeURIComponent(state.yt.query)}" target="_blank" rel="noreferrer">${t('yt.openExternal')} &#x2197;</a>`
+    : '';
+  return `<div class="state"><div class="state__icon">&#x1F4FA;</div><div class="state__title">${t('yt.empty')}</div><div class="state__sub">${sub}</div>${link}</div>`;
+}
+function ytSkeleton(): string {
+  return `<div class="ytgrid">${Array.from({ length: 8 }).map(() => `<div class="ytcard ytcard--skel"><div class="ytcard__thumb shimmer"></div><div class="skelline shimmer"></div><div class="skelline shimmer" style="width:45%"></div></div>`).join('')}</div>`;
+}
+function ytRowSkeleton(): string {
+  return Array.from({ length: 4 }).map(() => `<div class="ytrow ytrow--skel"><span class="ytrow__thumb shimmer"></span><span class="ytrow__body"><span class="skelline shimmer" style="width:85%"></span><span class="skelline shimmer" style="width:40%"></span></span></div>`).join('');
+}
+
 // ---------- modal / overlay ----------
 function openModal(html: string): void {
   const m = app.querySelector('#modal') as HTMLElement;
@@ -635,17 +902,51 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
     case 'prepProgress': handlePrep(msg.phase, msg.encoded, msg.speed, msg.percent); break;
     case 'addons': state.addons = msg.items; if (state.screen === 'settings') renderContent(); break;
     case 'addonResult': showToast(msg.ok ? `✓ ${msg.message}` : `✕ ${msg.message}`); break;
-    case 'continue': state.continue = msg.items; if (state.screen === 'grid') renderContent(); break;
+    case 'continue': state.continue = msg.items; if (state.section === 'film' && state.screen === 'grid') renderContent(); break;
+    case 'ytTrending':
+      state.yt.trending = msg.items; indexYt(msg.items); state.yt.loading = false; state.yt.error = false;
+      if (state.section === 'youtube' && state.yt.screen === 'home') renderContent();
+      break;
+    case 'ytResults':
+      if (msg.query === state.yt.query) {
+        state.yt.results = msg.items; indexYt(msg.items); state.yt.loading = false; state.yt.error = false;
+        if (state.section === 'youtube' && state.yt.screen === 'results') renderContent();
+      }
+      break;
+    case 'ytRelated':
+      if (state.yt.current && msg.id === state.yt.current.id) {
+        state.yt.upNext = msg.items; state.yt.upNextDone = true; indexYt(msg.items);
+        if (state.section === 'youtube' && state.yt.screen === 'watch') renderContent();
+      }
+      break;
+    case 'ytHistory':
+      state.yt.history = msg.items; indexYt(msg.items);
+      if (state.section === 'youtube' && state.yt.screen === 'history') renderContent();
+      break;
+    case 'ytFrame':
+      ytStream?.frame(msg.data, msg.w, msg.h, msg.seq);
+      break;
+    case 'ytMirror':
+      updateMirrorStatus(msg.state, msg.message);
+      break;
     case 'toast': showToast(msg.message); break;
     case 'streamError': hideOverlay(); closeModal(); if (player) player.streamError(msg.message); else openModal(`<div class="picker"><div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">${t('play.failed')}</div><div class="state__sub">${esc(msg.message)}</div></div></div>`); break;
     case 'error':
-      if (msg.scope === 'detail') { state.detailLoading = false; if (state.screen === 'detail') renderContent(); }
+      if (msg.scope === 'youtube') {
+        // Search/trending show an error box; a failed "up next" just leaves the list empty.
+        if (state.yt.screen === 'watch') { state.yt.upNextDone = true; }
+        else { state.yt.loading = false; state.yt.error = true; }
+        if (state.section === 'youtube') renderContent();
+      }
+      else if (msg.scope === 'detail') { state.detailLoading = false; if (state.screen === 'detail') renderContent(); }
       else if (msg.scope === 'streams') { hideOverlay(); closeModal(); }
       else if (msg.scope === 'subtitle') { player?.subtitleFailed(); }
-      else if (state.screen !== 'player') { state.loading = false; state.error = msg.message; renderContent(); }
+      else if (state.section === 'film' && state.screen !== 'player') { state.loading = false; state.error = msg.message; renderContent(); }
       break;
     case 'reload':
-      (app.querySelector('#search') as HTMLInputElement).value = ''; state.query = '';
+      (app.querySelector('#search') as HTMLInputElement).value = '';
+      if (state.section === 'youtube') { enterYtHome(); renderContent(); break; }
+      state.query = '';
       if (player) exitPlayer();
       loadCatalog();
       break;

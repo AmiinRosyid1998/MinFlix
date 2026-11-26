@@ -4,6 +4,9 @@ import { StremioService } from '../host/stremioService';
 import { AddonStore } from '../host/addonStore';
 import { ProgressStore } from '../host/progressStore';
 import { Transcoder } from '../host/transcoder';
+import { YtHistoryStore } from '../host/ytHistoryStore';
+import { YtMirror } from '../host/ytMirror';
+import { searchYouTube, trendingYouTube, relatedYouTube, setYtLog } from '../host/youtube';
 import { getText } from '../host/http';
 import { t, setLang } from '../common/i18n';
 import type { HostMessage, ClientMessage, StreamOption, Playback } from '../common/types';
@@ -16,6 +19,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private panel?: vscode.WebviewPanel;
+  private readonly ytChannel = vscode.window.createOutputChannel('MinFlix YouTube');
+  private ytMirror?: YtMirror;
   private lastResolve?: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; forceReencode: boolean; runtime?: number };
 
   constructor(
@@ -25,6 +30,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     private readonly addons: AddonStore,
     private readonly progress: ProgressStore,
     private readonly transcoder: Transcoder,
+    private readonly ytHistory: YtHistoryStore,
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -52,6 +58,23 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
 
   refresh(): void {
     this.post({ type: 'reload' });
+  }
+
+  dispose(): void {
+    this.ytMirror?.dispose();
+    this.ytChannel.dispose();
+  }
+
+  private ensureMirror(): YtMirror {
+    if (!this.ytMirror) {
+      const dir = this.ctx.globalStorageUri.fsPath;
+      try { require('fs').mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+      const mirror = new YtMirror(dir, (s) => this.ytChannel.appendLine('[mirror] ' + s));
+      mirror.onFrame = (f) => this.post({ type: 'ytFrame', data: f.data, w: f.w, h: f.h, seq: f.seq });
+      mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
+      this.ytMirror = mirror;
+    }
+    return this.ytMirror;
   }
 
   // ---- commands ----
@@ -129,6 +152,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   }
 
   private wire(webview: vscode.Webview): void {
+    setYtLog((s) => this.ytChannel.appendLine(s));
     const post = (msg: HostMessage): void => {
       void webview.postMessage(msg);
     };
@@ -276,6 +300,50 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'checkServer':
           await this.server.ensureStarted();
+          break;
+        case 'ytSearch':
+          try {
+            post({ type: 'ytResults', query: m.query, items: await searchYouTube(m.query) });
+          } catch (e) {
+            fail('youtube', e);
+          }
+          break;
+        case 'ytGetTrending':
+          try {
+            post({ type: 'ytTrending', items: await trendingYouTube() });
+          } catch (e) {
+            fail('youtube', e);
+          }
+          break;
+        case 'ytGetRelated':
+          try {
+            post({ type: 'ytRelated', id: m.id, items: await relatedYouTube(m.id) });
+          } catch (e) {
+            fail('youtube', e);
+          }
+          break;
+        case 'ytPlay':
+          void this.ensureMirror().play(m.id);
+          break;
+        case 'ytInput':
+          void this.ytMirror?.input(m.input);
+          break;
+        case 'ytStop':
+          void this.ytMirror?.stop();
+          break;
+        case 'openUrl':
+          if (/^https?:\/\//i.test(m.url)) void vscode.env.openExternal(vscode.Uri.parse(m.url));
+          break;
+        case 'ytAddHistory':
+          this.ytHistory.add(m.video);
+          post({ type: 'ytHistory', items: this.ytHistory.list() });
+          break;
+        case 'ytGetHistory':
+          post({ type: 'ytHistory', items: this.ytHistory.list() });
+          break;
+        case 'ytClearHistory':
+          this.ytHistory.clear();
+          post({ type: 'ytHistory', items: this.ytHistory.list() });
           break;
         case 'openInEditor':
           this.openInEditor();

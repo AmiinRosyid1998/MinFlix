@@ -26,6 +26,9 @@
 }
 
 * { box-sizing: border-box; }
+/* `.controls`/`.ytnav` set an explicit display, which would otherwise beat the
+   UA `[hidden]{display:none}` rule — force hidden to win everywhere. */
+[hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -267,7 +270,8 @@ body {
 
 /* ---- player mode: hide browse chrome, fill ---- */
 #app.is-player { padding: 0; gap: 0; height: 100%; }
-#app.is-player .topbar, #app.is-player .searchbar, #app.is-player .controls { display: none; }
+#app.is-player .topbar, #app.is-player .searchbar, #app.is-player .controls,
+#app.is-player .sectiontabs, #app.is-player .ytnav { display: none; }
 #app.is-player .content { flex: 1; min-height: 0; }
 
 .player {
@@ -444,6 +448,106 @@ body {
 .btn--ghost { background: transparent; color: var(--fg); border: 1px solid var(--border); box-shadow: none; }
 .btn--ghost:hover { border-color: var(--accent); filter: none; }
 .set__note { font-size: 11.5px; color: var(--muted); }
+
+/* ---- section tabs (Film | YouTube) ---- */
+.sectiontabs { display: flex; gap: var(--s2); }
+.sectiontab {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  border-radius: var(--radius); padding: 8px 12px; cursor: pointer;
+  font-family: inherit; font-size: 12.5px; font-weight: 600; letter-spacing: 0.2px;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+.sectiontab__ic { font-size: 13px; line-height: 1; }
+.sectiontab__ic--yt { color: #ff4d4d; }
+.sectiontab:hover { color: var(--fg); border-color: var(--accent); }
+.sectiontab.is-active { color: #fff; background: var(--brand-grad); border-color: transparent; box-shadow: 0 4px 14px rgba(124, 77, 255, 0.34); }
+.sectiontab.is-active .sectiontab__ic--yt { color: #fff; }
+
+/* ---- YouTube nav (Home | History) ---- */
+.ytnav { display: flex; gap: var(--s2); }
+.ytnav__btn {
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  border-radius: var(--radius-sm); padding: 5px 14px; cursor: pointer;
+  font-family: inherit; font-size: 12px; font-weight: 500; transition: color 120ms ease, border-color 120ms ease;
+}
+.ytnav__btn:hover { color: var(--fg); border-color: var(--accent); }
+.ytnav__btn.is-active { color: var(--fg); border-color: var(--accent); background: var(--surface-2); }
+
+/* ---- YouTube grid + cards ---- */
+.ytgrid { display: grid; grid-template-columns: 1fr; gap: var(--s3); }
+@container (min-width: 440px) { .ytgrid { grid-template-columns: repeat(2, 1fr); } }
+@container (min-width: 720px) { .ytgrid { grid-template-columns: repeat(3, 1fr); gap: var(--s4); } }
+.ytcard { cursor: pointer; outline: none; }
+.ytcard__thumb {
+  position: relative; aspect-ratio: 16 / 9; border-radius: var(--radius);
+  border: 1px solid var(--border); overflow: hidden; display: grid; place-items: center;
+  transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
+}
+.ytcard__img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ytcard:hover .ytcard__thumb, .ytcard:focus-visible .ytcard__thumb {
+  transform: translateY(-3px); box-shadow: 0 10px 28px rgba(124, 77, 255, 0.32); border-color: var(--accent);
+}
+.ytcard__play {
+  position: relative; z-index: 1; font-size: 15px; color: #fff;
+  width: 40px; height: 40px; border-radius: 50%; background: rgba(0, 0, 0, 0.55);
+  display: grid; place-items: center; opacity: 0; transform: scale(0.9);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+.ytcard:hover .ytcard__play, .ytcard:focus-visible .ytcard__play { opacity: 1; transform: scale(1); }
+.ytcard__dur {
+  position: absolute; right: 6px; bottom: 6px; z-index: 1;
+  font-size: 10.5px; font-weight: 600; color: #fff; background: rgba(0, 0, 0, 0.8);
+  border-radius: 4px; padding: 1px 5px; font-variant-numeric: tabular-nums;
+}
+.ytcard__title { margin-top: var(--s2); font-size: 12.5px; font-weight: 500; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ytcard__meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.ytcard--skel .ytcard__thumb { border: 0; }
+.ytgrid .ytcard { animation: cardIn 0.4s cubic-bezier(0.22, 0.61, 0.36, 1) backwards; }
+
+/* ---- YouTube watch (live Chrome mirror + up next) ---- */
+.ytstage {
+  position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+  border-radius: var(--radius); overflow: hidden; border: 1px solid var(--border);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); animation: heroIn 0.4s ease backwards;
+}
+.ytmirror { position: absolute; inset: 0; }
+.ytmirror__canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; outline: none; cursor: pointer; background: #000; }
+.ytmirror__status {
+  position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px; text-align: center; padding: var(--s4);
+  color: var(--muted); font-size: 12.5px; background: rgba(0, 0, 0, 0.35);
+}
+.ytmirror__status[hidden] { display: none; }
+.ytmirror__status .state__icon { font-size: 28px; }
+.ytwatch__title { margin: 0; font-size: 16px; font-weight: 700; line-height: 1.3; }
+.ytwatch__sub { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+.ytwatch__ch { font-size: 12.5px; color: var(--fg); }
+.ytwatch__note { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.ytwatch__ext { color: var(--accent); cursor: pointer; white-space: nowrap; }
+.ytwatch__ext:hover { text-decoration: underline; }
+.ytup { display: flex; flex-direction: column; gap: var(--s2); }
+.ytup__empty { font-size: 12px; color: var(--muted); padding: var(--s3); }
+.ytrow {
+  display: flex; gap: var(--s3); width: 100%; text-align: left; align-items: center;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 7px; cursor: pointer; color: var(--fg);
+  transition: border-color 120ms ease, background 120ms ease; animation: rowIn 0.3s ease backwards;
+}
+.ytrow:hover { border-color: var(--accent); background: var(--surface-2); }
+.ytrow__thumb { position: relative; flex: 0 0 120px; width: 120px; aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden; background: #000; }
+.ytrow__img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ytrow__dur { position: absolute; right: 4px; bottom: 4px; font-size: 10px; font-weight: 600; color: #fff; background: rgba(0, 0, 0, 0.8); border-radius: 3px; padding: 1px 4px; }
+.ytrow__body { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ytrow__title { font-size: 12.5px; font-weight: 500; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ytrow__ch { font-size: 11px; color: var(--muted); }
+.ytrow--skel { pointer-events: none; }
+.ytrow--skel .ytrow__thumb { border: 0; }
+
+/* ---- YouTube history ---- */
+.ythist__head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.ythist__clear { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: var(--radius-sm); padding: 4px 10px; cursor: pointer; font-family: inherit; font-size: 11.5px; transition: color 120ms ease, border-color 120ms ease; }
+.ythist__clear:hover { color: #e5534b; border-color: #e5534b; }
 
 /* ---- toast ---- */
 .toast {

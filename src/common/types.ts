@@ -70,6 +70,14 @@ export interface AddonInfo {
   types: string[];
 }
 
+/** A YouTube video surfaced by the keyless scraper (search / trending / related). */
+export interface YtVideo {
+  id: string;
+  title: string;
+  channel: string;
+  duration: string;
+}
+
 /** A playable stream option returned to the picker and sent back to resolve. */
 export interface StreamOption {
   key: string;
@@ -116,6 +124,12 @@ export type HostMessage =
   | { type: 'addonResult'; ok: boolean; message: string }
   | { type: 'continue'; items: ContinueItem[] }
   | { type: 'toast'; message: string }
+  | { type: 'ytResults'; query: string; items: YtVideo[] }
+  | { type: 'ytTrending'; items: YtVideo[] }
+  | { type: 'ytRelated'; id: string; items: YtVideo[] }
+  | { type: 'ytHistory'; items: YtVideo[] }
+  | { type: 'ytFrame'; data: string; w: number; h: number; seq: number }
+  | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error'; message?: string }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
 
@@ -142,4 +156,14 @@ export type ClientMessage =
   | { type: 'retryReencode' }
   | { type: 'seek'; time: number }
   | { type: 'checkServer' }
+  | { type: 'ytSearch'; query: string }
+  | { type: 'ytGetTrending' }
+  | { type: 'ytGetRelated'; id: string }
+  | { type: 'ytPlay'; id: string }
+  | { type: 'ytInput'; input: Record<string, unknown> }
+  | { type: 'ytStop' }
+  | { type: 'openUrl'; url: string }
+  | { type: 'ytAddHistory'; video: YtVideo }
+  | { type: 'ytGetHistory' }
+  | { type: 'ytClearHistory' }
   | { type: 'openInEditor' };
