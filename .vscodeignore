@@ -10,5 +10,6 @@ tsconfig.json
 **/*.map
 .gitignore
 .gitattributes
+PUBLISHING.md
 package-lock.json
 *.vsix

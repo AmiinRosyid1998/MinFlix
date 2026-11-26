@@ -97,7 +97,9 @@
     "typecheck": "tsc --noEmit",
     "vscode:prepublish": "npm run build",
     "package": "npm run typecheck && npm version patch --no-git-tag-version && vsce package",
-    "install:vsix": "node scripts/install-vsix.js"
+    "install:vsix": "node scripts/install-vsix.js",
+    "publish": "npm run typecheck && vsce publish",
+    "publish:patch": "npm run typecheck && vsce publish patch"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
