@@ -122,11 +122,11 @@ function ensureMini(): HTMLElement {
   el.className = 'ytmini'; el.id = 'ytmini'; el.hidden = true;
   el.innerHTML = `
     <button class="ytmini__video" id="ytminivideo" title="${t('yt.expand')}"></button>
-    <button class="ytmini__info" id="ytminiinfo" title="${t('yt.expand')}"><span class="ytmini__title" id="ytminititle"></span></button>
-    <div class="ytmini__ctrls">
-      <button class="ytpbtn" id="ytminipp" title="${t('player.playPause')}">&#x25B6;</button>
-      <button class="ytpbtn" id="ytminiexpand" title="${t('yt.expand')}">&#x2922;</button>
-      <button class="ytpbtn" id="ytminiclose" title="${t('yt.close')}">&#x2715;</button>
+    <div class="ytmini__bar">
+      <button class="ytmini__ic" id="ytminipp" title="${t('player.playPause')}">&#x25B6;</button>
+      <button class="ytmini__title" id="ytminiinfo" title="${t('yt.expand')}"><span id="ytminititle"></span></button>
+      <button class="ytmini__ic" id="ytminiexpand" title="${t('yt.expand')}">&#x2922;</button>
+      <button class="ytmini__ic" id="ytminiclose" title="${t('yt.close')}">&#x2715;</button>
     </div>`;
   app.append(el);
   el.querySelector('#ytminivideo')?.addEventListener('click', expandMini);
@@ -153,6 +153,12 @@ function updateMiniTitle(): void {
 }
 function expandMini(): void {
   if (!ytNowPlaying) return;
+  // Expanding always returns to the YouTube tab (the user may have moved to Film).
+  if (state.section !== 'youtube') {
+    state.section = 'youtube';
+    (app.querySelector('#search') as HTMLInputElement).value = '';
+    applySectionChrome('youtube');
+  }
   if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
   state.yt.current = ytNowPlaying;
   state.yt.screen = 'watch';
@@ -233,19 +239,18 @@ function mountShell(): void {
   app.innerHTML = `
     <header class="topbar">
       <button class="brand" id="brand" title="${t('brand.home')}">
-        <img class="brand__logo" src="${LOGO}" alt="" ${LOGO ? '' : 'hidden'} />
-        <span class="brand__name">MinFlix</span>
+        <img class="brand__logo" src="${LOGO}" alt="MinFlix" ${LOGO ? '' : 'hidden'} />
         <span class="brand__dot" id="serverdot" title="${t('srv.status')}"></span>
       </button>
+      <nav class="sectiontabs" id="sectiontabs">
+        <button class="sectiontab ${state.section === 'film' ? 'is-active' : ''}" data-section="film"><span class="sectiontab__ic">&#x1F3AC;</span>${t('sec.film')}</button>
+        <button class="sectiontab ${state.section === 'youtube' ? 'is-active' : ''}" data-section="youtube"><span class="sectiontab__ic sectiontab__ic--yt">&#x25B6;</span>${t('sec.youtube')}</button>
+      </nav>
       <div class="topbar__actions">
         <button class="iconbtn" id="settings" title="${t('top.settings')}">&#x2699;</button>
         <button class="iconbtn" id="popout" title="${t('top.popout')}">&#x2197;</button>
       </div>
     </header>
-    <nav class="sectiontabs" id="sectiontabs">
-      <button class="sectiontab ${state.section === 'film' ? 'is-active' : ''}" data-section="film"><span class="sectiontab__ic">&#x1F3AC;</span>${t('sec.film')}</button>
-      <button class="sectiontab ${state.section === 'youtube' ? 'is-active' : ''}" data-section="youtube"><span class="sectiontab__ic sectiontab__ic--yt">&#x25B6;</span>${t('sec.youtube')}</button>
-    </nav>
     <div class="searchbar">
       <span class="searchbar__icon">&#x1F50D;</span>
       <input id="search" type="search" placeholder="${state.section === 'youtube' ? t('yt.search') : t('search.placeholder')}" autocomplete="off" />
@@ -569,17 +574,20 @@ function exitPlayer(): void {
 }
 
 // ---------- YouTube section ----------
+function applySectionChrome(sec: Section): void {
+  const search = app.querySelector('#search') as HTMLInputElement;
+  app.querySelectorAll('.sectiontab').forEach((b) => b.classList.toggle('is-active', (b as HTMLElement).dataset.section === sec));
+  (app.querySelector('#filmcontrols') as HTMLElement).hidden = sec === 'youtube';
+  (app.querySelector('#ytnav') as HTMLElement).hidden = sec !== 'youtube';
+  search.placeholder = sec === 'youtube' ? t('yt.search') : t('search.placeholder');
+}
 function switchSection(sec: Section): void {
   if (sec === state.section) return;
   // YouTube keeps playing in the mini bar across tabs; it only stops when a Film
   // actually starts playing (see enterPlayer) or the user closes the mini.
   state.section = sec;
-  const search = app.querySelector('#search') as HTMLInputElement;
-  search.value = '';
-  app.querySelectorAll('.sectiontab').forEach((b) => b.classList.toggle('is-active', (b as HTMLElement).dataset.section === sec));
-  (app.querySelector('#filmcontrols') as HTMLElement).hidden = sec === 'youtube';
-  (app.querySelector('#ytnav') as HTMLElement).hidden = sec !== 'youtube';
-  search.placeholder = sec === 'youtube' ? t('yt.search') : t('search.placeholder');
+  (app.querySelector('#search') as HTMLInputElement).value = '';
+  applySectionChrome(sec);
   if (sec === 'youtube') enterYtHome();
   renderContent();
 }
@@ -632,9 +640,12 @@ function flipFrom(el: HTMLElement, first: DOMRect): void {
   const dx = first.left - last.left, dy = first.top - last.top;
   const sx = first.width / last.width, sy = first.height / last.height;
   if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && Math.abs(sx - 1) < 0.02 && Math.abs(sy - 1) < 0.02) return;
-  const parent = el.parentElement;
-  const prevOv = parent?.style.overflow;
-  if (parent) parent.style.overflow = 'visible'; // don't clip during the fly
+  // Unclip a few ancestors so the player isn't cut off while it flies.
+  const clipped: { el: HTMLElement; ov: string }[] = [];
+  for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) {
+    clipped.push({ el: p, ov: p.style.overflow });
+    p.style.overflow = 'visible';
+  }
   el.style.zIndex = '45';
   el.style.transformOrigin = 'top left';
   el.style.transition = 'none';
@@ -644,7 +655,7 @@ function flipFrom(el: HTMLElement, first: DOMRect): void {
   el.style.transform = 'translate(0px, 0px) scale(1, 1)';
   const done = (): void => {
     el.style.transition = ''; el.style.transform = ''; el.style.transformOrigin = ''; el.style.zIndex = '';
-    if (parent) parent.style.overflow = prevOv || '';
+    clipped.forEach((c) => { c.el.style.overflow = c.ov; });
     el.removeEventListener('transitionend', done);
   };
   el.addEventListener('transitionend', done);
