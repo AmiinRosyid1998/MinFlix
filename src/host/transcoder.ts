@@ -5,8 +5,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, ChildProcess, execFile } from 'child_process';
 
-// Static Windows ffmpeg build (GPL, includes libmp3lame) for standalone use.
-const FFMPEG_ZIP_URL = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+// Static ffmpeg builds (GPL, include libmp3lame) for standalone use. BtbN ships
+// Windows + Linux; macOS users install via PATH (brew/MacPorts) — see ensureTools.
+const FFMPEG_WIN_URL = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+const FFMPEG_LINUX_URL = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz';
+const EXE = process.platform === 'win32' ? '.exe' : '';
 
 interface Session {
   proc: ChildProcess;
@@ -34,13 +37,14 @@ export class Transcoder {
     this.out = vscode.window.createOutputChannel('MinFlix Transcoder');
   }
 
-  /** Path to ffmpeg/ffprobe: prefer a Stremio install, else a downloaded copy. */
+  /** Path to ffmpeg/ffprobe: a Stremio install (Windows), else a downloaded copy. */
   private tools(): { ffmpeg: string; ffprobe: string } | undefined {
-    const local = process.env.LOCALAPPDATA ?? '';
-    const candidates = [
-      { ffmpeg: path.join(local, 'Programs', 'stremio', 'ffmpeg.exe'), ffprobe: path.join(local, 'Programs', 'stremio', 'ffprobe.exe') },
-      { ffmpeg: path.join(this.baseDir, 'ffmpeg.exe'), ffprobe: path.join(this.baseDir, 'ffprobe.exe') },
-    ];
+    const candidates: { ffmpeg: string; ffprobe: string }[] = [];
+    if (process.platform === 'win32') {
+      const local = process.env.LOCALAPPDATA ?? '';
+      candidates.push({ ffmpeg: path.join(local, 'Programs', 'stremio', 'ffmpeg.exe'), ffprobe: path.join(local, 'Programs', 'stremio', 'ffprobe.exe') });
+    }
+    candidates.push({ ffmpeg: path.join(this.baseDir, `ffmpeg${EXE}`), ffprobe: path.join(this.baseDir, `ffprobe${EXE}`) });
     return candidates.find((c) => fs.existsSync(c.ffmpeg) && fs.existsSync(c.ffprobe));
   }
 
@@ -48,39 +52,64 @@ export class Transcoder {
     return !!this.tools();
   }
 
-  /** Ensure ffmpeg/ffprobe exist; download a static build on first use if needed. */
+  /** True if a command resolves and runs (i.e. it's on the system PATH). */
+  private canRun(cmd: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      try { execFile(cmd, ['-version'], { timeout: 5000, windowsHide: true } as object, (err) => resolve(!err)); }
+      catch { resolve(false); }
+    });
+  }
+
+  /** Ensure ffmpeg/ffprobe exist; use the system PATH or download on first use. */
   private async ensureTools(
     onProgress?: (p: { phase: string; percent?: number }) => void,
   ): Promise<{ ffmpeg: string; ffprobe: string }> {
     const found = this.tools();
     if (found) return found;
-    if (process.platform !== 'win32') {
-      throw new Error('ffmpeg tidak ditemukan. Pasang ffmpeg di PATH sistem.');
+    // System install (Stremio ships one; devs/Linux/mac usually have it on PATH).
+    if (await this.canRun('ffmpeg') && await this.canRun('ffprobe')) {
+      this.out.appendLine('[ffmpeg] memakai ffmpeg dari PATH sistem.');
+      return { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' };
     }
     onProgress?.({ phase: 'ffmpeg', percent: 0 });
-    await this.downloadFfmpeg(onProgress);
+    if (process.platform === 'win32') await this.downloadFfmpeg(FFMPEG_WIN_URL, 'zip', onProgress);
+    else if (process.platform === 'linux') await this.downloadFfmpeg(FFMPEG_LINUX_URL, 'tarxz', onProgress);
+    else throw new Error('ffmpeg tidak ditemukan. Pasang dulu: brew install ffmpeg');
     const after = this.tools();
     if (!after) throw new Error('Gagal menyiapkan ffmpeg.');
     return after;
   }
 
-  private async downloadFfmpeg(onProgress?: (p: { phase: string; percent?: number }) => void): Promise<void> {
+  private async downloadFfmpeg(url: string, kind: 'zip' | 'tarxz', onProgress?: (p: { phase: string; percent?: number }) => void): Promise<void> {
     fs.mkdirSync(this.baseDir, { recursive: true });
-    const zip = path.join(this.baseDir, 'ffmpeg.zip');
+    const archive = path.join(this.baseDir, kind === 'zip' ? 'ffmpeg.zip' : 'ffmpeg.tar.xz');
     const extract = path.join(this.baseDir, 'ffmpeg-dl');
     this.out.appendLine('[ffmpeg] mengunduh build statis (sekali saja)…');
-    await this.downloadFile(FFMPEG_ZIP_URL, zip, onProgress);
+    await this.downloadFile(url, archive, onProgress);
     this.out.appendLine('[ffmpeg] mengekstrak…');
     fs.rmSync(extract, { recursive: true, force: true });
-    await this.extractZip(zip, extract);
-    const ff = this.findExe(extract, 'ffmpeg.exe');
-    const fp = this.findExe(extract, 'ffprobe.exe');
-    if (!ff || !fp) throw new Error('ffmpeg.exe/ffprobe.exe tidak ditemukan dalam arsip.');
-    fs.copyFileSync(ff, path.join(this.baseDir, 'ffmpeg.exe'));
-    fs.copyFileSync(fp, path.join(this.baseDir, 'ffprobe.exe'));
-    fs.rmSync(zip, { force: true });
+    fs.mkdirSync(extract, { recursive: true });
+    if (kind === 'zip') await this.extractZip(archive, extract);
+    else await this.extractTarXz(archive, extract);
+    const ff = this.findExe(extract, `ffmpeg${EXE}`);
+    const fp = this.findExe(extract, `ffprobe${EXE}`);
+    if (!ff || !fp) throw new Error(`ffmpeg${EXE}/ffprobe${EXE} tidak ditemukan dalam arsip.`);
+    const outFf = path.join(this.baseDir, `ffmpeg${EXE}`);
+    const outFp = path.join(this.baseDir, `ffprobe${EXE}`);
+    fs.copyFileSync(ff, outFf);
+    fs.copyFileSync(fp, outFp);
+    if (process.platform !== 'win32') { try { fs.chmodSync(outFf, 0o755); fs.chmodSync(outFp, 0o755); } catch { /* ignore */ } }
+    fs.rmSync(archive, { force: true });
     fs.rmSync(extract, { recursive: true, force: true });
     this.out.appendLine('[ffmpeg] siap.');
+  }
+
+  private extractTarXz(file: string, dir: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const p = spawn('tar', ['-xJf', file, '-C', dir]);
+      p.on('error', reject);
+      p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`tar keluar dengan kode ${code}`))));
+    });
   }
 
   private downloadFile(
