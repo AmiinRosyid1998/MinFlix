@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="media/logo.png" width="130" alt="MinFlix" />
+  <img src="https://raw.githubusercontent.com/AmiinRosyid1998/MinFlix/main/media/logo.png" width="130" alt="MinFlix" />
 </p>
 
 <h1 align="center">MinFlix</h1>
@@ -79,7 +79,7 @@ npm run install:vsix # install it into VS Code
 
 | Browse | Detail | Player |
 |:---:|:---:|:---:|
-| ![Browse](media/screenshots/browse.png) | ![Detail](media/screenshots/detail.png) | ![Player](media/screenshots/player.png) |
+| ![Browse](https://raw.githubusercontent.com/AmiinRosyid1998/MinFlix/main/media/screenshots/browse.png) | ![Detail](https://raw.githubusercontent.com/AmiinRosyid1998/MinFlix/main/media/screenshots/detail.png) | ![Player](https://raw.githubusercontent.com/AmiinRosyid1998/MinFlix/main/media/screenshots/player.png) |
 
 ## License
 
