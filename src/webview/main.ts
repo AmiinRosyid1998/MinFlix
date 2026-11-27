@@ -98,6 +98,49 @@ let ytQueueItems: YtVideo[] = [];  // the real Mix queue (from the player)
 let ytQueueCurrent = -1;           // index of the now-playing item
 let ytMiniEl: HTMLElement | null = null;
 let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
+let ytTakeoverStart = 0; // resume position (s) for the next ytPlay, when taking over
+
+// ---- cross-window handoff ----
+type HandoffMsg = { state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number };
+let handoff: HandoffMsg | null = null;
+function handleHandoff(h: HandoffMsg): void {
+  if (h.state === 'handedOff') { // our playback was taken by another window → stop local UI
+    if (player) exitPlayer();
+    if (ytActive) stopYt();
+  }
+  handoff = h.state === 'none' ? null : h;
+  renderHandoffBanner();
+}
+function renderHandoffBanner(): void {
+  const el = app.querySelector('#handoffbar') as HTMLElement | null;
+  if (!el) return;
+  if (!handoff) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = `
+    <span class="handoff__ic">&#x25B6;</span>
+    <span class="handoff__body">
+      <span class="handoff__title">${t('handoff.other')}</span>
+      <span class="handoff__sub">${esc(handoff.title || (handoff.kind === 'youtube' ? 'YouTube' : t('sec.film')))}</span>
+    </span>
+    <button class="handoff__take" id="handofftake">${t('handoff.take')}</button>
+    <button class="handoff__x" id="handoffx" title="${t('yt.close')}">&#x2715;</button>`;
+  el.querySelector('#handofftake')?.addEventListener('click', () => { if (handoff) takeoverPlay(handoff); });
+  el.querySelector('#handoffx')?.addEventListener('click', () => { handoff = null; renderHandoffBanner(); });
+}
+function takeoverPlay(h: HandoffMsg): void {
+  const search = app.querySelector('#search') as HTMLInputElement;
+  if (h.kind === 'youtube') {
+    if (state.section !== 'youtube') { state.section = 'youtube'; search.value = ''; applySectionChrome('youtube'); }
+    if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
+    ytTakeoverStart = h.position;
+    openYtWatch({ id: h.id, title: h.title, channel: '', duration: '' });
+  } else {
+    if (state.section !== 'film') { state.section = 'film'; search.value = ''; applySectionChrome('film'); }
+    showOverlay(t('overlay.resuming'));
+    send({ type: 'resume', id: h.id, position: h.position });
+  }
+  handoff = null; renderHandoffBanner();
+}
 
 function updateMiniVisibility(): void {
   const onYtWatch = state.section === 'youtube' && state.yt.screen === 'watch';
@@ -167,7 +210,8 @@ function expandMini(): void {
 function startPlayback(v: YtVideo): void {
   ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
   ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
-  send({ type: 'ytPlay', id: v.id });
+  const start = ytTakeoverStart; ytTakeoverStart = 0;
+  send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined });
 }
 function stopYt(): void {
   ytStream?.destroy(); ytStream = null;
@@ -265,6 +309,7 @@ function mountShell(): void {
       <button class="ytnav__btn" data-ytnav="home">&#x1F3E0; ${t('yt.nav.home')}</button>
       <button class="ytnav__btn" data-ytnav="history">&#x1F550; ${t('yt.nav.history')}</button>
     </div>
+    <div class="handoff" id="handoffbar" hidden></div>
     <main id="content" class="content"></main>
     <div id="modal" class="modal" hidden></div>
     <div id="overlay" class="overlay" hidden>
@@ -570,6 +615,7 @@ function exitPlayer(): void {
   app.classList.remove('is-player');
   state.screen = state.returnScreen;
   renderContent();
+  send({ type: 'stopPlayback' }); // stop ffmpeg so it doesn't transcode on in the background
   send({ type: 'getContinue' }); // progress may have changed
 }
 
@@ -1194,6 +1240,9 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       ytQueueItems = msg.items; ytQueueCurrent = msg.current;
       if (msg.items.length) { indexYt(msg.items); }
       if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+      break;
+    case 'handoff':
+      handleHandoff(msg);
       break;
     case 'toast': showToast(msg.message); break;
     case 'streamError': hideOverlay(); closeModal(); if (player) player.streamError(msg.message); else openModal(`<div class="picker"><div class="state state--err"><div class="state__icon">&#x26A0;</div><div class="state__title">${t('play.failed')}</div><div class="state__sub">${esc(msg.message)}</div></div></div>`); break;

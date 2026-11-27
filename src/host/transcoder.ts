@@ -32,9 +32,44 @@ export class Transcoder {
   private readonly baseDir: string;
   private readonly out: vscode.OutputChannel;
 
+  // A session folder not touched within this window is treated as a dead orphan.
+  private static readonly STALE_MS = 3 * 60 * 1000;
+  private touchTimer?: ReturnType<typeof setInterval>;
+
   constructor(private readonly ctx: vscode.ExtensionContext) {
     this.baseDir = path.join(ctx.globalStorageUri.fsPath, 'transcode');
     this.out = vscode.window.createOutputChannel('MinFlix Transcoder');
+    this.cleanupOrphanSessions();
+    // Keep this window's live session folders "fresh" so another VS Code window's
+    // orphan sweep (globalStorage is shared) never deletes a folder we're using.
+    this.touchTimer = setInterval(() => {
+      const now = new Date();
+      for (const s of this.sessions.values()) {
+        try { fs.utimesSync(s.dir, now, now); } catch { /* ignore */ }
+      }
+    }, 30_000);
+  }
+
+  /**
+   * Remove leftover HLS session folders. `stopAll()` only clears sessions still
+   * tracked in memory; if VS Code closed mid-playback the folder is orphaned and
+   * never reclaimed (it grew to 260MB in testing). Only delete STALE folders:
+   * an active session in THIS or ANOTHER window is touched continuously, so a
+   * recent mtime means "in use" and is left alone. ffmpeg/ffprobe are files, not
+   * folders, so they're never touched here.
+   */
+  private cleanupOrphanSessions(): void {
+    const cutoff = Date.now() - Transcoder.STALE_MS;
+    try {
+      for (const e of fs.readdirSync(this.baseDir, { withFileTypes: true })) {
+        if (!e.isDirectory()) continue;
+        const dir = path.join(this.baseDir, e.name);
+        try {
+          if (fs.statSync(dir).mtimeMs > cutoff) continue; // fresh → another window may be using it
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        } catch { /* in use */ }
+      }
+    } catch { /* baseDir not created yet */ }
   }
 
   /** Path to ffmpeg/ffprobe: a Stremio install (Windows), else a downloaded copy. */
@@ -369,12 +404,13 @@ export class Transcoder {
       } catch {
         /* ignore */
       }
-      fs.rm(s.dir, { recursive: true, force: true }, () => undefined);
+      fs.rm(s.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }, () => undefined);
       this.sessions.delete(id);
     }
   }
 
   dispose(): void {
+    if (this.touchTimer) clearInterval(this.touchTimer);
     this.stopAll();
     this.server?.close();
     this.out.dispose();

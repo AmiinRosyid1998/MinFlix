@@ -54,7 +54,7 @@ export class YtMirror {
     await this.cmd('Runtime.evaluate', { expression: `window.__ytCtl&&window.__ytCtl(${JSON.stringify(cmd)}${a})` }, this.sessionId).catch(() => {});
   }
 
-  async play(id: string): Promise<void> {
+  async play(id: string, start = 0): Promise<void> {
     this.onState?.('starting');
     try {
       await this.ensure();
@@ -70,7 +70,7 @@ export class YtMirror {
       // A top-level embed URL shows "Error 153" (no embedder origin); framed from
       // a valid http://localhost origin it plays normally.
       const base = await this.ensureEmbedServer();
-      const url = `${base}/?v=${encodeURIComponent(id)}`;
+      const url = `${base}/?v=${encodeURIComponent(id)}${start > 0 ? `&t=${Math.floor(start)}` : ''}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
@@ -216,11 +216,18 @@ export class YtMirror {
 
   /** Remove leftover profile dirs from previous sessions (dead ones unlock). */
   private cleanProfiles(): void {
+    // Only remove STALE profiles: a profile a Chrome is actively using (this
+    // window or another VS Code window — globalStorage is shared) keeps getting
+    // written to, so a recent mtime means "in use" and is left alone.
+    const cutoff = Date.now() - 3 * 60 * 1000;
     try {
       for (const name of fs.readdirSync(this.storageDir)) {
-        if (name.startsWith('yt-profile-')) {
-          try { fs.rmSync(path.join(this.storageDir, name), { recursive: true, force: true }); } catch { /* locked = still in use */ }
-        }
+        if (!name.startsWith('yt-profile-')) continue;
+        const dir = path.join(this.storageDir, name);
+        try {
+          if (fs.statSync(dir).mtimeMs > cutoff) continue; // fresh → still in use somewhere
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch { /* locked = still in use */ }
       }
     } catch { /* storage dir may not exist yet */ }
   }
@@ -229,10 +236,12 @@ export class YtMirror {
     if (this.embedBase) return Promise.resolve(this.embedBase);
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
-        const raw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('v') ?? '';
+        const q = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        const raw = q.get('v') ?? '';
         const id = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '';
+        const t = Math.max(0, Math.floor(Number(q.get('t')) || 0));
         res.writeHead(id ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(id ? embedPage(id) : 'bad id');
+        res.end(id ? embedPage(id, t) : 'bad id');
       });
       server.on('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -406,7 +415,7 @@ for($i=0; $i -lt 20; $i++){
   Start-Sleep -Milliseconds 200
 }`;
 
-function embedPage(id: string): string {
+function embedPage(id: string, start = 0): string {
   // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host
   // can drive it and read state over CDP: window.__ytCtl(cmd,arg) + __ytState().
   return `<!doctype html><html><head><meta charset="utf-8" />
@@ -419,7 +428,7 @@ var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',read
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID},
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID${start > 0 ? `,start:${start}` : ''}},
     events:{
       onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
       onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);}

@@ -6,6 +6,7 @@ import { ProgressStore } from '../host/progressStore';
 import { Transcoder } from '../host/transcoder';
 import { YtHistoryStore } from '../host/ytHistoryStore';
 import { YtMirror } from '../host/ytMirror';
+import { PlaybackLock } from '../host/playbackLock';
 import { searchYouTube, trendingYouTube, relatedYouTube, setYtLog } from '../host/youtube';
 import { getText } from '../host/http';
 import { t, setLang } from '../common/i18n';
@@ -22,6 +23,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private readonly ytChannel = vscode.window.createOutputChannel('MinFlix YouTube');
   private ytMirror?: YtMirror;
   private lastResolve?: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; forceReencode: boolean; runtime?: number };
+  private readonly lock: PlaybackLock;
+  private playPos = 0; // current playback position (film seconds / youtube seconds)
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
@@ -31,7 +34,18 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     private readonly progress: ProgressStore,
     private readonly transcoder: Transcoder,
     private readonly ytHistory: YtHistoryStore,
-  ) {}
+  ) {
+    this.lock = new PlaybackLock(ctx);
+    // Another VS Code window took the single-playback slot → stop here and offer "take it back".
+    this.lock.onTakenOver = (was) => {
+      this.transcoder.stopAll();
+      void this.ytMirror?.stop();
+      this.post({ type: 'handoff', state: 'handedOff', kind: was.kind, id: was.id, title: was.title, position: 0 });
+    };
+    // Another window's playback started/stopped/switched → update the banner here.
+    this.lock.onOtherChanged = (o) =>
+      this.post({ type: 'handoff', state: o ? 'otherPlaying' : 'none', kind: o?.kind ?? 'film', id: o?.id ?? '', title: o?.title ?? '', position: o?.position ?? 0 });
+  }
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
@@ -61,6 +75,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose(): void {
+    this.lock.dispose();
     this.ytMirror?.dispose();
     this.ytChannel.dispose();
   }
@@ -72,10 +87,13 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       const mirror = new YtMirror(dir, (s) => this.ytChannel.appendLine('[mirror] ' + s));
       mirror.onFrame = (f) => this.post({ type: 'ytFrame', data: f.data, w: f.w, h: f.h, seq: f.seq });
       mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
-      mirror.onPlayerState = (s) => this.post({
-        type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
-        vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '',
-      });
+      mirror.onPlayerState = (s) => {
+        if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
+        this.post({
+          type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
+          vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '',
+        });
+      };
       mirror.onQueue = (items, current) => this.post({
         type: 'ytQueue',
         items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
@@ -172,9 +190,12 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
 
     const recv = webview.onDidReceiveMessage(async (m: ClientMessage) => {
       switch (m.type) {
-        case 'ready':
+        case 'ready': {
           post({ type: 'serverStatus', state: this.server.state });
+          const o = this.lock.activeOther();
+          if (o) post({ type: 'handoff', state: 'otherPlaying', kind: o.kind, id: o.id, title: o.title, position: o.position });
           break;
+        }
         case 'getCatalog':
           try {
             const items = await this.stremio.getCatalog(m.catalogType, m.catalogId);
@@ -243,6 +264,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         case 'saveProgress': {
+          this.playPos = m.position; // keep the cross-window lock's position fresh
           const prev = this.progress.get(m.id);
           const stream = this.lastResolve?.id === m.id ? this.lastResolve.stream : prev?.stream;
           await this.progress.set({
@@ -267,7 +289,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           this.lastResolve = { stream: p.stream, metaType: p.metaType, id: p.id, title: p.name, poster: p.poster, forceReencode: false, runtime: p.duration };
           try {
-            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, false, Math.max(0, Math.floor(p.position - 3))) });
+            const pos = typeof m.position === 'number' ? m.position : p.position;
+            post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, false, Math.max(0, Math.floor(pos - 3))) });
           } catch (e) {
             post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
           }
@@ -310,6 +333,10 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'checkServer':
           await this.server.ensureStarted();
           break;
+        case 'stopPlayback':
+          this.transcoder.stopAll(); // user left the player — stop transcoding + reclaim segments
+          this.lock.release();
+          break;
         case 'ytSearch':
           try {
             post({ type: 'ytResults', query: m.query, items: await searchYouTube(m.query) });
@@ -332,7 +359,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         case 'ytPlay':
-          void this.ensureMirror().play(m.id);
+          this.playPos = m.start ?? 0;
+          this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
+          void this.ensureMirror().play(m.id, m.start);
           break;
         case 'ytInput':
           void this.ytMirror?.input(m.input);
@@ -342,6 +371,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'ytStop':
           void this.ytMirror?.stop();
+          this.lock.release();
           break;
         case 'openUrl':
           if (/^https?:\/\//i.test(m.url)) void vscode.env.openExternal(vscode.Uri.parse(m.url));
@@ -402,6 +432,10 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     // back to the Cinemeta runtime hint when the probed value is implausibly small.
     const hint = ctx.runtime ?? 0;
     const finalDuration = hint > 0 && (!duration || duration < hint * 0.5) ? hint : duration;
+
+    // Take the single-playback slot (any other window playing stops on its next poll).
+    this.playPos = seekTime;
+    this.lock.claim({ kind: 'film', id, title, resume: ctx }, () => this.playPos);
 
     return {
       id, metaType, title, poster,

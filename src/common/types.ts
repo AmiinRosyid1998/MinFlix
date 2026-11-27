@@ -132,6 +132,7 @@ export type HostMessage =
   | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error'; message?: string }
   | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string }
   | { type: 'ytQueue'; items: YtVideo[]; current: number }
+  | { type: 'handoff'; state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
 
@@ -153,15 +154,16 @@ export type ClientMessage =
   | { type: 'removeAddon'; url: string }
   | { type: 'serverAction'; action: 'stop' | 'clearCache' }
   | { type: 'getContinue' }
-  | { type: 'resume'; id: string }
+  | { type: 'resume'; id: string; position?: number }
   | { type: 'setLang'; lang: 'id' | 'en' }
   | { type: 'retryReencode' }
   | { type: 'seek'; time: number }
   | { type: 'checkServer' }
+  | { type: 'stopPlayback' }
   | { type: 'ytSearch'; query: string }
   | { type: 'ytGetTrending' }
   | { type: 'ytGetRelated'; id: string }
-  | { type: 'ytPlay'; id: string }
+  | { type: 'ytPlay'; id: string; title?: string; start?: number }
   | { type: 'ytInput'; input: Record<string, unknown> }
   | { type: 'ytControl'; cmd: string; arg?: number }
   | { type: 'ytStop' }
