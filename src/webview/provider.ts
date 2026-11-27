@@ -25,6 +25,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastResolve?: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; forceReencode: boolean; runtime?: number };
   private readonly lock: PlaybackLock;
   private playPos = 0; // current playback position (film seconds / youtube seconds)
+  private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
+  private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
+  private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
@@ -39,6 +42,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     // Another VS Code window took the single-playback slot → stop here and offer "take it back".
     this.lock.onTakenOver = (was) => {
       this.transcoder.stopAll();
+      this.lastPlayback = undefined;
       void this.ytMirror?.stop();
       this.post({ type: 'handoff', state: 'handedOff', kind: was.kind, id: was.id, title: was.title, position: 0 });
     };
@@ -89,6 +93,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
       mirror.onPlayerState = (s) => {
         if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
+        // Mix auto-advanced inside the mirror → refresh the lock title so other windows update.
+        if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
         this.post({
           type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
           vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '',
@@ -192,8 +198,27 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       switch (m.type) {
         case 'ready': {
           post({ type: 'serverStatus', state: this.server.state });
-          const o = this.lock.activeOther();
-          if (o) post({ type: 'handoff', state: 'otherPlaying', kind: o.kind, id: o.id, title: o.title, position: o.position });
+          const mine = this.lock.read();
+          if (mine && mine.owner === this.lock.windowId) {
+            // This window still owns playback but its webview was recreated (the
+            // panel/view was moved) — the mirror/transcoder are still alive, so
+            // restore the player UI in place instead of showing a reloaded home.
+            if (mine.kind === 'youtube' && this.ytMirror) {
+              this.ytMirror.resync(); // re-push the real Mix queue (+ now-playing index) to the fresh webview
+              post({ type: 'ytResume', id: mine.id, title: mine.title, start: this.playPos });
+            } else if (mine.kind === 'film' && this.lastPlayback) {
+              post({ type: 'playback', playback: {
+                ...this.lastPlayback,
+                resumePosition: this.playPos,
+                resumeSubtitle: this.lastSubtitle,
+                resumeVolume: this.lastAudio.volume,
+                resumeSoundOn: this.lastAudio.soundOn,
+              } });
+            }
+          } else {
+            const o = this.lock.activeOther();
+            if (o) post({ type: 'handoff', state: 'otherPlaying', kind: o.kind, id: o.id, title: o.title, position: o.position });
+          }
           break;
         }
         case 'getCatalog':
@@ -330,12 +355,18 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'setLang':
           setLang(m.lang);
           break;
+        case 'setSubtitle':
+          this.lastSubtitle = m.trackId; // remembered so a view-move reload restores it
+          break;
+        case 'setAudio':
+          this.lastAudio = { soundOn: m.soundOn, volume: m.volume };
+          break;
         case 'checkServer':
           await this.server.ensureStarted();
           break;
         case 'stopPlayback':
           this.transcoder.stopAll(); // user left the player — stop transcoding + reclaim segments
-          this.lock.release();
+          if (this.lock.releaseIfKind('film')) this.lastPlayback = undefined;
           break;
         case 'ytSearch':
           try {
@@ -359,6 +390,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         case 'ytPlay':
+          this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
           void this.ensureMirror().play(m.id, m.start);
@@ -371,7 +403,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'ytStop':
           void this.ytMirror?.stop();
-          this.lock.release();
+          this.lock.releaseIfKind('youtube'); // don't drop a film lock that already took over
           break;
         case 'openUrl':
           if (/^https?:\/\//i.test(m.url)) void vscode.env.openExternal(vscode.Uri.parse(m.url));
@@ -437,11 +469,15 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     this.playPos = seekTime;
     this.lock.claim({ kind: 'film', id, title, resume: ctx }, () => this.playPos);
 
-    return {
+    const playback: Playback = {
       id, metaType, title, poster,
       directUrl: playlistUrl, transcodeUrl: playlistUrl, isHls: true,
       subtitles, duration: finalDuration, startOffset: seekTime,
     };
+    // A different film starts fresh (no subtitle, muted); seek/retry of the same film keeps the choices.
+    if (this.lastPlayback?.id !== id) { this.lastSubtitle = null; this.lastAudio = { soundOn: false, volume: 1 }; }
+    this.lastPlayback = playback;
+    return playback;
   }
 
   private html(webview: vscode.Webview): string {

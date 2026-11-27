@@ -114,18 +114,21 @@ function handleHandoff(h: HandoffMsg): void {
 function renderHandoffBanner(): void {
   const el = app.querySelector('#handoffbar') as HTMLElement | null;
   if (!el) return;
-  if (!handoff) { el.hidden = true; return; }
+  // Blocking overlay: while another window is playing, this one is locked
+  // (no dismiss). The only ways out are "take over" or the other window stopping.
+  // Shown for 'otherPlaying' and the brief 'handedOff' gap before the follow-up
+  // 'otherPlaying' arrives, so the UI never flashes open mid-takeover.
+  if (!handoff || handoff.state === 'none') { el.hidden = true; return; }
   el.hidden = false;
   el.innerHTML = `
-    <span class="handoff__ic">&#x25B6;</span>
-    <span class="handoff__body">
-      <span class="handoff__title">${t('handoff.other')}</span>
-      <span class="handoff__sub">${esc(handoff.title || (handoff.kind === 'youtube' ? 'YouTube' : t('sec.film')))}</span>
-    </span>
-    <button class="handoff__take" id="handofftake">${t('handoff.take')}</button>
-    <button class="handoff__x" id="handoffx" title="${t('yt.close')}">&#x2715;</button>`;
+    <div class="handoff__card">
+      <div class="handoff__ic">&#x25B6;</div>
+      <div class="handoff__title">${t('handoff.other')}</div>
+      <div class="handoff__sub">${esc(handoff.title || (handoff.kind === 'youtube' ? 'YouTube' : t('sec.film')))}</div>
+      <button class="handoff__take" id="handofftake">${t('handoff.take')}</button>
+      <div class="handoff__note">${t('handoff.note')}</div>
+    </div>`;
   el.querySelector('#handofftake')?.addEventListener('click', () => { if (handoff) takeoverPlay(handoff); });
-  el.querySelector('#handoffx')?.addEventListener('click', () => { handoff = null; renderHandoffBanner(); });
 }
 function takeoverPlay(h: HandoffMsg): void {
   const search = app.querySelector('#search') as HTMLInputElement;
@@ -219,6 +222,25 @@ function stopYt(): void {
   ytQueueItems = []; ytQueueCurrent = -1;
   showMini(false);
   send({ type: 'ytStop' });
+}
+// The webview was recreated (view moved) while a YouTube video was playing. The
+// Chrome mirror is still alive in the host, so re-attach the watch screen WITHOUT
+// sending ytPlay — incoming frames just resume painting into the fresh canvas.
+function restoreYtWatch(v: YtVideo): void {
+  if (state.section !== 'youtube') {
+    state.section = 'youtube';
+    (app.querySelector('#search') as HTMLInputElement).value = '';
+    applySectionChrome('youtube');
+  }
+  ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
+  ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
+  ytById.set(v.id, v);
+  if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
+  state.yt.current = v;
+  state.yt.upNext = []; state.yt.upNextDone = false;
+  state.yt.screen = 'watch';
+  send({ type: 'ytGetRelated', id: v.id });
+  renderContent();
 }
 
 let player: Player | null = null;
@@ -820,7 +842,6 @@ function ytControlBar(): string {
         <div class="ytbar__grp">
           <button class="ytpbtn" id="ytmute" title="${t('player.mute')}">&#x1F509;</button>
           <input type="range" class="ytbar__vol" id="ytvol" min="0" max="100" value="100" />
-          <button class="ytpbtn" id="ytfs" title="${t('player.fullscreen')}">&#x26F6;</button>
         </div>
       </div>
     </div>`;
@@ -861,11 +882,11 @@ function buildWatchDom(content: HTMLElement, yt: YtState): void {
     renderContent();
   });
   content.querySelector('#ytext')?.addEventListener('click', () => openExternal(ytWatchUrl(ytPlayingId || v.id)));
-  wireYtControls(content, stage);
+  wireYtControls(content);
   wireYtList(content);
   if (v.id !== ytPlayingId) startPlayback(v);
 }
-function wireYtControls(content: HTMLElement, stage: HTMLElement): void {
+function wireYtControls(content: HTMLElement): void {
   const ctl = (cmd: string, arg?: number): void => send({ type: 'ytControl', cmd, arg });
   content.querySelector('#ytpp')?.addEventListener('click', () => ctl(ytLastPaused ? 'play' : 'pause'));
   content.querySelector('#ytprev')?.addEventListener('click', () => ctl('prev'));
@@ -882,10 +903,6 @@ function wireYtControls(content: HTMLElement, stage: HTMLElement): void {
   seek?.addEventListener('change', () => { ctl('seek', Number(seek.value)); ytSeeking = false; });
   const vol = content.querySelector('#ytvol') as HTMLInputElement;
   vol?.addEventListener('input', () => ctl('vol', Number(vol.value)));
-  content.querySelector('#ytfs')?.addEventListener('click', () => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void stage.requestFullscreen?.();
-  });
   content.querySelector('#ytplhead')?.addEventListener('click', () => {
     ytListOpen = !ytListOpen;
     const list = content.querySelector('#ytup') as HTMLElement;
@@ -1184,8 +1201,11 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
   switch (msg.type) {
     case 'serverStatus': state.server = msg.state; setServerDot(msg.state); break;
     case 'catalog':
-      if (msg.catalogType === state.catalogType && msg.catalogId === state.catalogId && state.screen === 'grid') {
-        state.items = msg.items; state.loading = false; renderContent();
+      // Store the catalog even when we're not on the grid right now (e.g. a view-move
+      // resume jumped straight into the player) so Back shows it instead of skeletons.
+      if (msg.catalogType === state.catalogType && msg.catalogId === state.catalogId) {
+        state.items = msg.items; state.loading = false;
+        if (state.screen === 'grid') renderContent();
       }
       break;
     case 'searchResults':
@@ -1240,6 +1260,9 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       ytQueueItems = msg.items; ytQueueCurrent = msg.current;
       if (msg.items.length) { indexYt(msg.items); }
       if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+      break;
+    case 'ytResume':
+      restoreYtWatch({ id: msg.id, title: msg.title, channel: '', duration: '' });
       break;
     case 'handoff':
       handleHandoff(msg);

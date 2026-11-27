@@ -590,23 +590,35 @@ body {
 .ythist__clear { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: var(--radius-sm); padding: 4px 10px; cursor: pointer; font-family: inherit; font-size: 11.5px; transition: color 120ms ease, border-color 120ms ease; }
 .ythist__clear:hover { color: #e5534b; border-color: #e5534b; }
 
-/* ---- cross-window handoff banner ---- */
+/* ---- cross-window handoff: blocking overlay (another window is playing) ---- */
 .handoff {
-  display: flex; align-items: center; gap: var(--s2);
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-  border-radius: var(--radius-sm); padding: 8px 10px;
-  animation: rowIn 0.25s ease backwards;
+  position: fixed; inset: 0; z-index: 2000;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+  background: rgba(8, 8, 12, 0.5);
+  backdrop-filter: blur(12px) saturate(0.85);
+  -webkit-backdrop-filter: blur(12px) saturate(0.85);
+  animation: handoffIn 0.2s ease backwards;
 }
 .handoff[hidden] { display: none; }
-.handoff__ic { flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%; background: var(--brand-grad); color: #fff; display: grid; place-items: center; font-size: 11px; box-shadow: 0 2px 8px rgba(124, 77, 255, 0.4); }
-.handoff__body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.handoff__title { font-size: 12px; font-weight: 600; }
-.handoff__sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.handoff__take { flex: 0 0 auto; border: 0; background: var(--btn-bg); color: #fff; border-radius: var(--radius-sm); padding: 6px 12px; font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 10px rgba(124, 77, 255, 0.3); transition: filter 120ms ease; }
+@keyframes handoffIn { from { opacity: 0; } to { opacity: 1; } }
+.handoff__card {
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  text-align: center; width: 100%; max-width: 300px;
+  padding: 26px 22px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  animation: handoffPop 0.22s cubic-bezier(0.2, 0.8, 0.3, 1.2) backwards;
+}
+@keyframes handoffPop { from { transform: scale(0.9); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+.handoff__ic { width: 50px; height: 50px; border-radius: 50%; background: var(--brand-grad); color: #fff; display: grid; place-items: center; font-size: 19px; box-shadow: 0 6px 22px rgba(124, 77, 255, 0.5); }
+.handoff__title { font-size: 15px; font-weight: 700; line-height: 1.25; }
+.handoff__sub { font-size: 12.5px; color: var(--muted); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.handoff__take { width: 100%; border: 0; background: var(--btn-bg); color: #fff; border-radius: var(--radius-sm); padding: 11px 16px; margin-top: 4px; font-family: inherit; font-size: 13px; font-weight: 700; cursor: pointer; box-shadow: 0 4px 16px rgba(124, 77, 255, 0.35); transition: filter 120ms ease; }
 .handoff__take:hover { filter: brightness(1.08); }
-.handoff__x { flex: 0 0 auto; width: 24px; height: 24px; border: 0; background: transparent; color: var(--muted); cursor: pointer; border-radius: 5px; font-size: 11px; }
-.handoff__x:hover { color: var(--fg); background: var(--surface); }
+.handoff__note { font-size: 11px; color: var(--muted); opacity: 0.85; line-height: 1.4; }
 
 /* ---- toast ---- */
 .toast {

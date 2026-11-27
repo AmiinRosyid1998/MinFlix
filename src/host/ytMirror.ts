@@ -54,6 +54,12 @@ export class YtMirror {
     await this.cmd('Runtime.evaluate', { expression: `window.__ytCtl&&window.__ytCtl(${JSON.stringify(cmd)}${a})` }, this.sessionId).catch(() => {});
   }
 
+  /** Force the current Mix queue to be re-emitted on the next poll — a recreated
+   *  webview (the view was moved) has lost it and needs it pushed again. */
+  resync(): void {
+    this.lastQueueKey = '';
+  }
+
   async play(id: string, start = 0): Promise<void> {
     this.onState?.('starting');
     try {
@@ -355,7 +361,11 @@ export class YtMirror {
       const ws = this.ws;
       if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error('CDP not connected')); return; }
       const id = ++this.msgId;
-      this.pending.set(id, (m) => (m.error ? reject(new Error(m.error.message || 'CDP error')) : resolve(m)));
+      // A hung command (e.g. a session detaching) must not wedge forever — time it out.
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('CDP timeout: ' + method));
+      }, 12000);
+      this.pending.set(id, (m) => { clearTimeout(timer); (m.error ? reject(new Error(m.error.message || 'CDP error')) : resolve(m)); });
       const msg: Json = { id, method, params: params || {} };
       if (sessionId) msg.sessionId = sessionId;
       ws.send(JSON.stringify(msg));

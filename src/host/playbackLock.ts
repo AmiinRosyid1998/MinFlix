@@ -68,12 +68,42 @@ export class PlaybackLock {
     this.write({ ...c, owner: this.windowId, position: getPos() || 0, heartbeat: Date.now() });
   }
 
+  /**
+   * The in-progress item changed without a re-claim (e.g. a YouTube Mix
+   * auto-advanced inside the mirror) — refresh the lock's metadata in place so
+   * other windows show the new title. No-op unless the id/title actually moved.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  updateCurrent(meta: { id?: string; title?: string; resume?: any }): void {
+    if (!this.playing || !this.current) return;
+    const nextId = meta.id ?? this.current.id;
+    const nextTitle = meta.title ?? this.current.title;
+    if (nextId === this.current.id && nextTitle === this.current.title) return;
+    this.current = { ...this.current, id: nextId, title: nextTitle, resume: meta.resume ?? this.current.resume };
+    const f = this.read();
+    if (!f || f.owner !== this.windowId) return;
+    this.write({ ...f, id: this.current.id, title: this.current.title, resume: this.current.resume, heartbeat: Date.now() });
+  }
+
   release(): void {
     this.playing = false;
     this.current = undefined;
     this.getPos = undefined;
     const f = this.read();
     if (f && f.owner === this.windowId) this.write(null);
+  }
+
+  /**
+   * Release the slot only if we still hold it for this exact kind. Guards against a
+   * stale stop arriving after the other medium already took the slot — e.g. starting
+   * a film makes the webview stop YouTube, and that late `ytStop` must not drop the
+   * film lock the film just claimed. Returns whether it actually released.
+   */
+  releaseIfKind(kind: 'film' | 'youtube'): boolean {
+    const f = this.read();
+    if (!f || f.owner !== this.windowId || f.kind !== kind) return false;
+    this.release();
+    return true;
   }
 
   private tick(): void {

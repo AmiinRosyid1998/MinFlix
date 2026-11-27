@@ -30,9 +30,14 @@ export class Player {
   private lastSaved = 0;
   private hlsRecover = 0;
   private offset = 0; // movie time this HLS stream starts at (transcode-seek)
+  private resumeInner = 0; // local seconds to seek to on load (resume after a view-move reload)
+  private resumeDone = false;
+  private resumeVol = 1; // volume to restore on a view-move reload
   private started = false;
   private idleTimer: number | undefined;
   private bufTimer: number | undefined;
+  private resizeObs?: ResizeObserver;
+  private readonly onFsChange = (): void => this.positionSubs();
 
   constructor(
     private readonly root: HTMLElement,
@@ -50,6 +55,11 @@ export class Player {
     this.lastSaved = 0;
     this.hlsRecover = 0;
     this.offset = pb.startOffset ?? 0;
+    // Resume after a view-move reload: the same transcode is still being written as
+    // an event playlist (all segments kept), so seek the fresh video to where we were.
+    this.resumeInner = pb.resumePosition != null ? Math.max(0, pb.resumePosition - this.offset) : 0;
+    this.resumeDone = false;
+    this.resumeVol = pb.resumeVolume ?? 1;
     this.started = false;
     this.renderDom();
     this.bind();
@@ -57,6 +67,8 @@ export class Player {
     if (pb.isHls && pb.directUrl) this.loadHls(pb.directUrl);
     else if (pb.directUrl) this.loadDirect(pb.directUrl);
     else this.showError(t('player.noSource'));
+    // Restore the subtitle the viewer had chosen before a view-move reload.
+    if (pb.resumeSubtitle) this.selectSub(pb.resumeSubtitle);
   }
 
   setSubtitleText(trackId: string, vtt: string): void {
@@ -75,6 +87,8 @@ export class Player {
     this.saveProgress(true);
     window.clearTimeout(this.idleTimer);
     window.clearInterval(this.bufTimer);
+    this.resizeObs?.disconnect();
+    document.removeEventListener('fullscreenchange', this.onFsChange);
     this.hls?.destroy();
     this.hls = undefined;
     if (this.video) {
@@ -95,7 +109,7 @@ export class Player {
   private loadHls(url: string): void {
     this.hls?.destroy();
     if (Hls.isSupported()) {
-      this.hls = new Hls({ maxBufferLength: 30, enableWorker: true, startPosition: 0 });
+      this.hls = new Hls({ maxBufferLength: 30, enableWorker: true, startPosition: this.resumeInner || 0 });
       this.hls.loadSource(url);
       this.hls.attachMedia(this.video);
       this.hls.on(Hls.Events.ERROR, (_e, data) => {
@@ -134,7 +148,11 @@ export class Player {
   private autostart(): void {
     if (this.started) return;
     this.started = true;
-    this.video.volume = 1;
+    // Restore the prior volume so the one unmute click gives back the exact level. We
+    // keep muted autoplay even when resuming with sound: in the webview an unmuted
+    // autoplay without a fresh gesture plays silently (audio gated) with no cue, so the
+    // honest path is muted + the one-click "enable sound" affordance.
+    this.video.volume = this.resumeVol;
     this.video.muted = true;
     void this.video
       .play()
@@ -150,6 +168,12 @@ export class Player {
     this.video.muted = false;
     this.setUnmuteHint(false);
     this.updateMute();
+    this.reportAudio();
+  }
+
+  /** Tell the host the current audio choice so a view-move reload can restore it. */
+  private reportAudio(): void {
+    this.host.send({ type: 'setAudio', soundOn: !this.video.muted && this.video.volume > 0, volume: this.video.volume });
   }
 
   private setUnmuteHint(show: boolean): void {
@@ -248,8 +272,8 @@ export class Player {
       this.wake();
     });
     const vol = this.q('[data-el="vol"]') as HTMLInputElement;
-    vol.addEventListener('input', () => { v.volume = Number(vol.value); v.muted = Number(vol.value) === 0; });
-    this.q('[data-el="mute"]').addEventListener('click', () => { v.muted = !v.muted; if (!v.muted) this.setUnmuteHint(false); this.updateMute(); });
+    vol.addEventListener('input', () => { v.volume = Number(vol.value); v.muted = Number(vol.value) === 0; this.reportAudio(); });
+    this.q('[data-el="mute"]').addEventListener('click', () => { v.muted = !v.muted; if (!v.muted) this.setUnmuteHint(false); this.updateMute(); this.reportAudio(); });
     this.q('[data-el="unmute"]').addEventListener('click', () => this.enableSound());
     this.q('[data-el="cc"]').addEventListener('click', () => this.toggleMenu());
     this.q('[data-el="pip"]').addEventListener('click', () => this.togglePip());
@@ -272,6 +296,12 @@ export class Player {
     player.addEventListener('mousemove', () => this.wake());
     player.addEventListener('keydown', (e) => this.onKey(e as KeyboardEvent));
     (player as HTMLElement).focus();
+    // Keep subtitles pinned to the bottom of the actual (letterboxed) video frame,
+    // not the black bars, as the panel resizes or enters/exits fullscreen.
+    this.resizeObs = new ResizeObserver(() => this.positionSubs());
+    this.resizeObs.observe(this.video);
+    v.addEventListener('resize', () => this.positionSubs()); // fires when video dimensions are known
+    document.addEventListener('fullscreenchange', this.onFsChange);
     this.wake();
   }
 
@@ -290,8 +320,28 @@ export class Player {
     this.q('[data-el="dur"]').textContent = fmt(dur);
   }
 
+  /** Pin the subtitle line to the bottom of the real video picture. With object-fit:
+   *  contain, a 16:9 film in a tall narrow panel is letterboxed — bottom:10% of the
+   *  player would land in the black bar below the film, so offset by the bar height. */
+  private positionSubs(): void {
+    const subs = this.q('[data-el="subs"]') as HTMLElement;
+    const v = this.video;
+    const cw = v.clientWidth, ch = v.clientHeight, vw = v.videoWidth, vh = v.videoHeight;
+    if (!cw || !ch || !vw || !vh) { subs.style.bottom = ''; return; }
+    const scale = Math.min(cw / vw, ch / vh);
+    const dispH = vh * scale; // the film's rendered height inside the element
+    const barY = Math.max(0, (ch - dispH) / 2); // letterbox bar height
+    subs.style.bottom = `${Math.round(barY + dispH * 0.05)}px`;
+  }
+
   private onMeta(): void {
     this.applyDuration();
+    this.positionSubs();
+    // Native HLS path (hls.js startPosition doesn't apply): seek once to the resume point.
+    if (this.resumeInner > 0 && !this.resumeDone && !Hls.isSupported()) {
+      this.resumeDone = true;
+      try { this.video.currentTime = this.resumeInner; } catch { /* ignore */ }
+    }
   }
 
   /** Movie time = transcode offset + local player time. */
@@ -346,7 +396,7 @@ export class Player {
       case 'ArrowUp': v.volume = Math.min(1, v.volume + 0.1); break;
       case 'ArrowDown': v.volume = Math.max(0, v.volume - 0.1); break;
       case 'f': this.toggleFull(); break;
-      case 'm': v.muted = !v.muted; this.updateMute(); break;
+      case 'm': v.muted = !v.muted; this.updateMute(); this.reportAudio(); break;
       case 'Escape': if (!document.fullscreenElement) { this.destroy(); this.host.onBack(); } break;
     }
   }
@@ -355,7 +405,10 @@ export class Player {
   private toggle(): void {
     if (this.video.paused) {
       this.video.muted = false; // the click is the user gesture that unlocks audio
+      this.setUnmuteHint(false);
       void this.video.play().catch(() => undefined);
+      this.updateMute();
+      this.reportAudio();
     } else {
       this.video.pause();
     }
@@ -486,6 +539,8 @@ export class Player {
     }
     this.renderCue();
     this.buildCcMenu();
+    // Remember the choice so a view-move reload restores it (local files can't be restored).
+    this.host.send({ type: 'setSubtitle', trackId: id && id !== 'local' ? id : null });
   }
 
   private loadLocalSub(file: File): void {

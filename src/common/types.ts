@@ -106,6 +106,10 @@ export interface Playback {
   duration?: number;
   /** Movie time (seconds) this HLS stream begins at (for transcode-seek). */
   startOffset?: number;
+  // Restore the viewer's choices after a view-move reload (set only on resume).
+  resumeSubtitle?: string | null;
+  resumeVolume?: number;
+  resumeSoundOn?: boolean;
 }
 
 /** Messages host -> webview */
@@ -132,6 +136,7 @@ export type HostMessage =
   | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error'; message?: string }
   | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string }
   | { type: 'ytQueue'; items: YtVideo[]; current: number }
+  | { type: 'ytResume'; id: string; title: string; start: number }
   | { type: 'handoff'; state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
@@ -158,6 +163,8 @@ export type ClientMessage =
   | { type: 'setLang'; lang: 'id' | 'en' }
   | { type: 'retryReencode' }
   | { type: 'seek'; time: number }
+  | { type: 'setSubtitle'; trackId: string | null }
+  | { type: 'setAudio'; soundOn: boolean; volume: number }
   | { type: 'checkServer' }
   | { type: 'stopPlayback' }
   | { type: 'ytSearch'; query: string }
