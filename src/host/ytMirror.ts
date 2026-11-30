@@ -34,6 +34,11 @@ export class YtMirror {
   private currentId?: string;     // the video id currently requested
   private fellBack = false;       // this id already switched to the full-watch-page fallback
   private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (to remove later)
+  // Persistent Chrome profile: cookies + consent accumulate across sessions so
+  // YouTube treats the hidden Chrome as a returning visitor (far fewer "an error
+  // occurred" blocks) instead of a brand-new anonymous client every launch.
+  private static readonly PERSIST_PROFILE = 'yt-profile';
+  private usingThrowaway = false; // the live profile is a one-off (persistent one was locked)
   // 16:9 render surface. RW/RH is the CEILING (fullscreen quality unchanged); the
   // live viewport (vw/vh) shrinks to match the panel so a small side panel streams
   // far fewer pixels. The Chrome viewport is forced to vw/vh via Emulation, so
@@ -295,7 +300,9 @@ export class YtMirror {
     try { this.embedServer?.close(); } catch { /* ignore */ }
     this.embedServer = undefined;
     this.embedBase = undefined;
-    if (this.profile) { try { fs.rmSync(this.profile, { recursive: true, force: true }); } catch { /* locked */ } }
+    // Keep the persistent profile (its cookies are the whole point); only a one-off
+    // profile is discarded.
+    if (this.profile && this.usingThrowaway) { try { fs.rmSync(this.profile, { recursive: true, force: true }); } catch { /* locked */ } }
   }
 
   // ---- internals ----
@@ -315,15 +322,15 @@ export class YtMirror {
     }
   }
 
-  /** Remove leftover profile dirs from previous sessions (dead ones unlock). */
-  private cleanProfiles(): void {
-    // Only remove STALE profiles: a profile a Chrome is actively using (this
-    // window or another VS Code window — globalStorage is shared) keeps getting
-    // written to, so a recent mtime means "in use" and is left alone.
+  /** Sweep leftover one-off / pre-persistence profile dirs (keep the persistent one). */
+  private reapOldProfiles(): void {
+    // A profile a Chrome is actively using keeps getting written to, so a recent
+    // mtime means "in use" and is left alone. The persistent profile is always kept.
     const cutoff = Date.now() - 3 * 60 * 1000;
     try {
       for (const name of fs.readdirSync(this.storageDir)) {
-        if (!name.startsWith('yt-profile-')) continue;
+        if (name === YtMirror.PERSIST_PROFILE) continue; // keep the persistent profile
+        if (!name.startsWith('yt-profile-') && !name.startsWith('yt-tmp-')) continue;
         const dir = path.join(this.storageDir, name);
         try {
           if (fs.statSync(dir).mtimeMs > cutoff) continue; // fresh → still in use somewhere
@@ -358,20 +365,41 @@ export class YtMirror {
     const browser = findBrowser();
     if (!browser) { this.onState?.('nobrowser'); throw new Error('Chrome/Edge not found'); }
     this.log('launching ' + browser);
-    const wsUrl = await this.launch(browser);
-    await this.connect(wsUrl);
+    this.reapOldProfiles();
+    // Prefer the persistent profile (accumulated cookies/consent). If it is locked
+    // by another VS Code window's live Chrome, the launch forwards to it and our
+    // process exits early — fall back to a one-off profile just for this session.
+    // (Chrome itself reclaims a STALE lock from a crashed owner, so that case still
+    // lands on the persistent profile.)
+    try {
+      const wsUrl = await this.launch(browser, path.join(this.storageDir, YtMirror.PERSIST_PROFILE), false);
+      await this.connect(wsUrl);
+    } catch (e) {
+      this.log('persistent profile unavailable (' + (e instanceof Error ? e.message : String(e)) + ') → one-off profile');
+      this.killProc(); // don't leak a half-started Chrome from the failed attempt
+      const wsUrl = await this.launch(browser, path.join(this.storageDir, 'yt-tmp-' + Date.now()), true);
+      await this.connect(wsUrl);
+    }
     this.hideWindow(); // drop the offscreen window from the taskbar ASAP
   }
 
-  private launch(browser: string): Promise<string> {
+  /** Kill the hidden Chrome process tree (renderers survive a plain kill on Windows). */
+  private killProc(): void {
+    const pid = this.proc?.pid;
+    this.proc = undefined;
+    if (pid === undefined) return;
+    if (process.platform === 'win32') {
+      try { spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* ignore */ }
+    } else {
+      try { process.kill(pid); } catch { /* ignore */ }
+    }
+  }
+
+  private launch(browser: string, profile: string, throwaway: boolean): Promise<string> {
     return new Promise((resolve, reject) => {
-      // A UNIQUE profile each launch: a lingering Chrome from a previous session
-      // would otherwise lock a shared profile and make the new launch forward to
-      // it (→ "Not attached to an active page"). Clean up stale ones best-effort.
-      this.cleanProfiles();
       this.hidden = false;
-      const profile = path.join(this.storageDir, 'yt-profile-' + Date.now());
       this.profile = profile;
+      this.usingThrowaway = throwaway;
       const args = [
         '--remote-debugging-port=0',
         `--user-data-dir=${profile}`,
