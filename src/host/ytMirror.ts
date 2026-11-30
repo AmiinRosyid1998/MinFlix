@@ -691,7 +691,8 @@ var ID=${JSON.stringify(id)};
 var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,st:-1,ready:false};
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID,listType:'playlist'${start > 0 ? `,start:${start}` : ''}},
+    videoId:ID,
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID,index:0${start > 0 ? `,start:${start}` : ''}},
     events:{
       onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
       onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);S.st=e.data;if(e.data===1)S.err=0;},
