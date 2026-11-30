@@ -108,7 +108,12 @@ function handleHandoff(h: HandoffMsg): void {
     if (player) exitPlayer();
     if (ytActive) stopYt();
   }
+  const prev = handoff;
   handoff = h.state === 'none' ? null : h;
+  // A position-only refresh (same banner) keeps handoff.position current for a
+  // take-over without rebuilding the DOM every poll (avoids flicker / lost clicks).
+  if (prev && handoff && prev.state === handoff.state && prev.kind === handoff.kind
+    && prev.id === handoff.id && prev.title === handoff.title) return;
   renderHandoffBanner();
 }
 function renderHandoffBanner(): void {

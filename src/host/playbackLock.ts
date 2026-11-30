@@ -123,6 +123,7 @@ export class PlaybackLock {
     const other = this.activeOther();
     const key = other ? `${other.owner}:${other.kind}:${other.id}` : '';
     if (key !== this.lastOtherKey) { this.lastOtherKey = key; this.onOtherChanged?.(other); }
+    else if (other) this.onOtherChanged?.(other); // same item, newer position → keep hand-off time current
   }
 
   dispose(): void {

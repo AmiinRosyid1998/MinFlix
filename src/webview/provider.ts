@@ -31,6 +31,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private readonly lock: PlaybackLock;
   private playPos = 0; // current playback position (film seconds / youtube seconds)
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
+  private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
@@ -100,6 +101,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
         // Mix auto-advanced inside the mirror → refresh the lock title so other windows update.
         if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
+        if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
         this.post({
           type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
           vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '', q: s.q ?? '',
@@ -202,6 +204,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     const recv = webview.onDidReceiveMessage(async (m: ClientMessage) => {
       switch (m.type) {
         case 'ready': {
+          this.ytHidden = false; // a fresh webview is on-screen
           post({ type: 'serverStatus', state: this.server.state });
           const mine = this.lock.read();
           if (mine && mine.owner === this.lock.windowId) {
@@ -403,6 +406,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         case 'ytPlay':
+          this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
@@ -418,6 +422,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           void this.ytMirror?.setViewport(m.width);
           break;
         case 'ytVisible':
+          this.ytHidden = !m.visible;
           if (m.visible) void this.ytMirror?.resumeMirror();
           else void this.ytMirror?.pauseMirror();
           break;

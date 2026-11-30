@@ -212,12 +212,14 @@ export class YtMirror {
    *  keeps playing, so audio continues — you can minimize and keep listening. */
   async pauseMirror(): Promise<void> {
     if (!this.active) return;
-    this.stopStatePolling();
     this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
       await this.cmd('Page.stopScreencast', {}, this.sessionId).catch(() => {});
       this.screencasting = false;
     }
+    // State polling stays on so playPos (and the cross-window lock) keeps tracking
+    // the still-playing audio — otherwise a hand-off resumes from a stale time. The
+    // host just doesn't forward those updates to the hidden webview (no backlog).
   }
 
   /** Webview visible again: restart the screencast and snap the UI to the real
