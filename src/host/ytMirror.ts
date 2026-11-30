@@ -424,6 +424,10 @@ export class YtMirror {
             const a = await this.cmd('Target.attachToTarget', { targetId, flatten: true });
             this.sessionId = a.result.sessionId as string;
             await this.cmd('Page.enable', {}, this.sessionId);
+            // Diagnostics: surface YouTube's own error/exception logs to the output
+            // channel so a playback failure shows its real cause (not a guess).
+            await this.cmd('Log.enable', {}, this.sessionId).catch(() => {});
+            await this.cmd('Runtime.enable', {}, this.sessionId).catch(() => {});
             settled = true;
             resolve();
           } catch (e) { settled = true; reject(e instanceof Error ? e : new Error(String(e))); }
@@ -454,6 +458,18 @@ export class YtMirror {
         h: p.metadata?.deviceHeight || YtMirror.RH,
         seq: ++this.seq,
       });
+    } else if (m.method === 'Log.entryAdded') {
+      const e = m.params?.entry;
+      if (e && e.level === 'error') this.log(`[page error] ${String(e.text || '').slice(0, 300)}${e.url ? ` (${String(e.url).slice(0, 80)})` : ''}`);
+    } else if (m.method === 'Runtime.consoleAPICalled') {
+      const p = m.params;
+      if (p?.type === 'error') {
+        const text = (p.args || []).map((a: Json) => a?.value ?? a?.description ?? a?.type ?? '').join(' ').slice(0, 300);
+        this.log(`[console error] ${text}`);
+      }
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      const d = m.params?.exceptionDetails;
+      this.log(`[exception] ${String(d?.exception?.description || d?.text || '').slice(0, 300)}`);
     }
   }
 
