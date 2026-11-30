@@ -377,7 +377,12 @@ export class YtMirror {
         '--remote-debugging-port=0',
         `--user-data-dir=${profile}`,
         '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble',
-        '--disable-session-crashed-bubble', '--disable-infobars', '--disable-features=Translate',
+        // CalculateNativeWinOcclusion: our window lives offscreen, so Windows marks it
+        // occluded and Chrome throttles/stops its media after a grace period (~40s) —
+        // the consistent "an error occurred" cutoff. Disabling the occlusion check (as
+        // other VS Code YouTube players do) keeps media playing in the hidden window.
+        '--disable-session-crashed-bubble', '--disable-infobars',
+        '--disable-features=Translate,CalculateNativeWinOcclusion',
         '--autoplay-policy=no-user-gesture-required',
         // Keep rendering while offscreen so the screencast never freezes.
         '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
