@@ -20,6 +20,18 @@ const LOCAL_VIDEO_EXTS = ['mp4', 'mkv', 'avi', 'mov', 'webm', 'm4v', 'ts', 'flv'
 // Reliable public-domain test asset (verified playable in-browser).
 const TEST_STREAM = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
 
+/** Human reason for a YouTube IFrame player error code (100/101/150/2/5). */
+function ytErrMessage(code: number): string {
+  switch (code) {
+    case 100: return t('yt.errRemoved');
+    case 101:
+    case 150: return t('yt.errEmbed');
+    case 2: return t('yt.errParam');
+    case 5: return t('yt.errHtml5');
+    default: return t('yt.errGeneric');
+  }
+}
+
 export class CineDockViewProvider implements vscode.WebviewViewProvider {
   static readonly viewId = 'minflix.view';
 
@@ -32,6 +44,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private playPos = 0; // current playback position (film seconds / youtube seconds)
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
   private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
+  private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
@@ -101,6 +114,18 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
         // Mix auto-advanced inside the mirror → refresh the lock title so other windows update.
         if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
+        // The embed refused to play (age-restricted, embedding off, removed): show why
+        // instead of YouTube's blank "unavailable" frame. Surface each code only once.
+        const err = typeof s.err === 'number' ? s.err : 0;
+        if (err !== this.lastYtErr) {
+          this.lastYtErr = err;
+          if (err) {
+            this.ytChannel.appendLine(`[mirror] player error code ${err}`);
+            this.post({ type: 'ytMirror', state: 'error', message: ytErrMessage(err) });
+          } else {
+            this.post({ type: 'ytMirror', state: 'live' }); // recovered (e.g. Mix advanced) → hide overlay
+          }
+        }
         if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
         this.post({
           type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
@@ -407,6 +432,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'ytPlay':
           this.ytHidden = false; // an explicit play means the webview is on-screen
+          this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
