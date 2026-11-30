@@ -31,6 +31,9 @@ export class YtMirror {
   private seq = 0;
   private screencasting = false;
   private active = false; // a video is playing (used to scope pause/resume on hide)
+  private currentId?: string;     // the video id currently requested
+  private fellBack = false;       // this id already switched to the full-watch-page fallback
+  private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (to remove later)
   // 16:9 render surface. RW/RH is the CEILING (fullscreen quality unchanged); the
   // live viewport (vw/vh) shrinks to match the panel so a small side panel streams
   // far fewer pixels. The Chrome viewport is forced to vw/vh via Emulation, so
@@ -88,6 +91,9 @@ export class YtMirror {
     this.onState?.('starting');
     try {
       await this.ensure();
+      this.currentId = id;
+      this.fellBack = false;
+      await this.clearWatchScript(); // a new play starts from the embed again, not a stale fallback
       await this.cmd('Emulation.setDeviceMetricsOverride', {
         width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
@@ -111,6 +117,38 @@ export class YtMirror {
       this.log('play error: ' + (e instanceof Error ? e.message : String(e)));
       this.onState?.('error', e instanceof Error ? e.message : String(e));
     }
+  }
+
+  /** True while the current video could still be retried on the full watch page. */
+  canFallback(): boolean {
+    return !!this.sessionId && !!this.currentId && !this.fellBack;
+  }
+
+  /**
+   * The embed refused the video (owner disabled embedding). Reload it as the full
+   * youtube.com watch page in the same hidden Chrome — a real origin plays it. An
+   * injected bootstrap exposes the same __ytCtl/__ytState/__ytQueue (against the
+   * page's movie_player) and blows the player up to fill the frame. A genuinely
+   * age-restricted video reports status != OK here, surfacing the real reason.
+   */
+  async playWatchPageFallback(): Promise<void> {
+    if (!this.sessionId || !this.currentId || this.fellBack) return;
+    this.fellBack = true;
+    const id = this.currentId;
+    this.log(`embed blocked → full watch page fallback for ${id}`);
+    const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
+    this.watchScriptId = r?.result?.identifier as string | undefined;
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}`;
+    await this.cmd('Page.navigate', { url }, this.sessionId).catch(() => {});
+    this.lastQueueKey = '';
+  }
+
+  /** Stop injecting the watch-page bootstrap (before going back to the embed flow). */
+  private async clearWatchScript(): Promise<void> {
+    if (this.sessionId && this.watchScriptId) {
+      await this.cmd('Page.removeScriptToEvaluateOnNewDocument', { identifier: this.watchScriptId }, this.sessionId).catch(() => {});
+    }
+    this.watchScriptId = undefined;
   }
 
   async input(evt: Record<string, unknown>): Promise<void> {
@@ -197,6 +235,9 @@ export class YtMirror {
 
   async stop(): Promise<void> {
     this.active = false;
+    this.currentId = undefined;
+    this.fellBack = false;
+    await this.clearWatchScript();
     this.stopStatePolling();
     this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
@@ -478,6 +519,47 @@ for($i=0; $i -lt 20; $i++){
   }
   Start-Sleep -Milliseconds 200
 }`;
+
+// Injected into youtube.com/watch (the fallback for embed-disabled videos). Blows
+// the player up to fill the viewport, keeps it playing, and exposes the SAME
+// __ytCtl/__ytState/__ytQueue hooks the embed uses — driving the page's own
+// movie_player (identical API). Reports status != OK (e.g. age gate) as err 150.
+const WATCH_BOOTSTRAP = `(function(){
+  var CSS="html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}"
+    +"ytd-masthead,#masthead-container,tp-yt-app-header{display:none!important}"
+    +"#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important}"
+    +"video.html5-main-video,video.video-stream{width:100vw!important;height:100vh!important;left:0!important;top:0!important;object-fit:contain!important}";
+  function style(){if(document.getElementById('__mf'))return;var s=document.createElement('style');s.id='__mf';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
+  var moved=false;
+  function relocate(){var p=document.getElementById('movie_player');if(p&&!moved&&document.body){document.body.appendChild(p);moved=true;try{window.dispatchEvent(new Event('resize'));}catch(_){}}}
+  function mp(){return document.getElementById('movie_player');}
+  var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false};
+  setInterval(function(){
+    style();relocate();
+    try{var p=mp();if(p&&p.getCurrentTime){
+      S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
+      if(p.getVolume)S.vol=p.getVolume();if(p.isMuted)S.muted=p.isMuted();
+      var d=p.getVideoData&&p.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}
+      S.q=p.getPlaybackQuality?p.getPlaybackQuality():'';S.ready=true;
+      S.paused=p.getPlayerState?(p.getPlayerState()!==1&&p.getPlayerState()!==3):S.paused;
+      if(p.getPlayerState&&p.getPlayerState()===-1&&p.playVideo){try{p.playVideo();}catch(_){}}
+    }}catch(_){}
+    try{var ps=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.playabilityStatus;if(ps&&ps.status&&ps.status!=='OK')S.err=150;}catch(_){}
+  },300);
+  window.__ytState=function(){return JSON.stringify(S);};
+  window.__ytQueue=function(){try{var p=mp();return JSON.stringify({ids:(p.getPlaylist&&p.getPlaylist())||[],qi:(p.getPlaylistIndex&&p.getPlaylistIndex())||0});}catch(_){return '{}';}};
+  window.__ytCtl=function(cmd,arg){try{var p=mp();if(!p)return;
+    if(cmd==='play')p.playVideo();
+    else if(cmd==='pause')p.pauseVideo();
+    else if(cmd==='seek')p.seekTo(arg,true);
+    else if(cmd==='rel')p.seekTo((p.getCurrentTime()||0)+arg,true);
+    else if(cmd==='vol'){p.setVolume(arg);if(arg>0&&p.isMuted())p.unMute();}
+    else if(cmd==='mute'){p.isMuted()?p.unMute():p.mute();}
+    else if(cmd==='next'){if(p.nextVideo)p.nextVideo();}
+    else if(cmd==='prev'){if(p.previousVideo)p.previousVideo();}
+    else if(cmd==='at'){if(p.playVideoAt)p.playVideoAt(arg);}
+  }catch(_){}};
+})();`;
 
 function embedPage(id: string, start = 0): string {
   // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host

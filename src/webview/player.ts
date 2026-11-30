@@ -231,8 +231,14 @@ export class Player {
               <button class="pbtn pbtn--skip" data-el="back10" title="${t('player.back10')}"><span>&#x21BA;</span><i>10</i></button>
               <button class="pbtn pbtn--play" data-el="play" title="${t('player.playPause')}">&#x25B6;</button>
               <button class="pbtn pbtn--skip" data-el="fwd10" title="${t('player.fwd10')}"><span>&#x21BB;</span><i>10</i></button>
-              <button class="pbtn" data-el="mute" title="${t('player.mute')}">&#x1F50A;</button>
-              <input class="player__vol" data-el="vol" type="range" min="0" max="1" value="1" step="0.05" />
+              <div class="volc" data-el="volc">
+                <div class="volc__pop">
+                  <div class="volc__track"><input class="volc__popvol" data-el="volpop" type="range" min="0" max="1" value="1" step="0.05" /></div>
+                  <button class="volc__popmute" data-el="popmute" title="${t('player.mute')}">&#x1F50A;</button>
+                </div>
+                <button class="pbtn" data-el="mute" title="${t('player.mute')}">&#x1F50A;</button>
+                <input class="player__vol volc__inline" data-el="vol" type="range" min="0" max="1" value="1" step="0.05" />
+              </div>
             </div>
             <div class="player__group">
               <button class="pbtn" data-el="cc" title="${t('player.subtitle')}">CC</button>
@@ -272,8 +278,19 @@ export class Player {
       this.wake();
     });
     const vol = this.q('[data-el="vol"]') as HTMLInputElement;
-    vol.addEventListener('input', () => { v.volume = Number(vol.value); v.muted = Number(vol.value) === 0; this.reportAudio(); });
-    this.q('[data-el="mute"]').addEventListener('click', () => { v.muted = !v.muted; if (!v.muted) this.setUnmuteHint(false); this.updateMute(); this.reportAudio(); });
+    const volpop = this.q('[data-el="volpop"]') as HTMLInputElement;
+    const volc = this.q('[data-el="volc"]');
+    const setVol = (val: number): void => { v.volume = val; v.muted = val === 0; vol.value = String(val); volpop.value = String(val); this.reportAudio(); this.updateMute(); };
+    vol.addEventListener('input', () => setVol(Number(vol.value)));
+    volpop.addEventListener('input', () => setVol(Number(volpop.value)));
+    // Narrow panel hides the inline slider → the speaker opens the vertical pop-up
+    // instead of muting; wide keeps the one-click mute.
+    const toggleMuteBtn = (): void => { v.muted = !v.muted; if (!v.muted) this.setUnmuteHint(false); this.updateMute(); this.reportAudio(); };
+    this.q('[data-el="mute"]').addEventListener('click', (e) => {
+      if (getComputedStyle(vol).display === 'none') { e.stopPropagation(); volc.classList.toggle('open'); return; }
+      toggleMuteBtn();
+    });
+    this.q('[data-el="popmute"]').addEventListener('click', (e) => { e.stopPropagation(); toggleMuteBtn(); });
     this.q('[data-el="unmute"]').addEventListener('click', () => this.enableSound());
     this.q('[data-el="cc"]').addEventListener('click', () => this.toggleMenu());
     this.q('[data-el="pip"]').addEventListener('click', () => this.togglePip());
@@ -447,8 +464,12 @@ export class Player {
     this.q('[data-el="bufpct"]').textContent = t('player.loading', { pct });
   }
   private updateMute(): void {
-    this.q('[data-el="mute"]').innerHTML = this.video.muted || this.video.volume === 0 ? '\u{1F507}' : '\u{1F50A}';
-    (this.q('[data-el="vol"]') as HTMLInputElement).value = String(this.video.muted ? 0 : this.video.volume);
+    const muteIcon = this.video.muted || this.video.volume === 0 ? '\u{1F507}' : '\u{1F50A}';
+    this.q('[data-el="mute"]').innerHTML = muteIcon;
+    this.q('[data-el="popmute"]').innerHTML = muteIcon;
+    const shown = String(this.video.muted ? 0 : this.video.volume);
+    (this.q('[data-el="vol"]') as HTMLInputElement).value = shown;
+    (this.q('[data-el="volpop"]') as HTMLInputElement).value = shown;
   }
   private wake(): void {
     const player = this.q('.player');
@@ -488,11 +509,11 @@ export class Player {
   private buildCcMenu(): void {
     const list = this.q('[data-el="ccitems"]');
     const subs = this.pb?.subtitles ?? [];
-    const item = (id: string, label: string): string =>
-      `<button class="player__menu-item${this.activeSub === id || (id === '' && this.activeSub === null) ? ' is-active' : ''}" data-sub="${escapeHtml(id)}">${label}</button>`;
+    const item = (id: string, label: string, source?: string): string =>
+      `<button class="player__menu-item${this.activeSub === id || (id === '' && this.activeSub === null) ? ' is-active' : ''}" data-sub="${escapeHtml(id)}"><span class="player__menu-lang">${label}</span>${source ? `<span class="player__menu-src">${escapeHtml(source)}</span>` : ''}</button>`;
     const rows = [item('', t('player.subOff'))];
     if (this.localSubName) rows.push(item('local', `&#x1F4C1; ${escapeHtml(this.localSubName)}`));
-    for (const s of subs) rows.push(item(s.id, escapeHtml(s.label)));
+    for (const s of subs) rows.push(item(s.id, escapeHtml(s.label), s.source));
     if (subs.length === 0 && !this.localSubName) {
       rows.push(`<div class="player__menu-empty">${t('player.noSubtitle')}</div>`);
     }

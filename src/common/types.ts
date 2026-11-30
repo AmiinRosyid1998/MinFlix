@@ -61,6 +61,7 @@ export interface SubtitleOption {
   lang: string;
   label: string;
   url: string;
+  source?: string; // where the track came from (addon name, or "Local file")
 }
 
 export interface AddonInfo {
@@ -133,7 +134,7 @@ export type HostMessage =
   | { type: 'ytRelated'; id: string; items: YtVideo[] }
   | { type: 'ytHistory'; items: YtVideo[] }
   | { type: 'ytFrame'; data: string; w: number; h: number; seq: number }
-  | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error'; message?: string }
+  | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error' | 'blocked'; message?: string }
   | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }
   | { type: 'ytQueue'; items: YtVideo[]; current: number }
   | { type: 'ytResume'; id: string; title: string; start: number }

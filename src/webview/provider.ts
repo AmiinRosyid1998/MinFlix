@@ -121,9 +121,17 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           this.lastYtErr = err;
           if (err) {
             this.ytChannel.appendLine(`[mirror] player error code ${err}`);
-            this.post({ type: 'ytMirror', state: 'error', message: ytErrMessage(err) });
+            if ((err === 101 || err === 150) && this.ytMirror?.canFallback()) {
+              // Embed refused (usually just "embedding disabled") → retry on the full
+              // watch page. If that's also blocked (truly age-restricted), it reports
+              // the error again and this branch shows the message (canFallback is false).
+              this.post({ type: 'ytMirror', state: 'starting' }); // spinner over the "unavailable" frame
+              void this.ytMirror.playWatchPageFallback();
+            } else {
+              this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
+            }
           } else {
-            this.post({ type: 'ytMirror', state: 'live' }); // recovered (e.g. Mix advanced) → hide overlay
+            this.post({ type: 'ytMirror', state: 'live' }); // recovered → hide overlay
           }
         }
         if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
@@ -523,7 +531,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       const stem = path.basename(entry, path.extname(entry)).toLowerCase();
       if (stem !== base && !stem.startsWith(base + '.')) continue; // belongs to this video?
       const tail = stem === base ? '' : stem.slice(base.length + 1); // "en" in movie.en.srt
-      out.push({ id: `local-sub:${entry}`, lang: tail || 'und', label: entry, url: path.join(dir, entry) });
+      out.push({ id: `local-sub:${entry}`, lang: tail || 'und', label: entry, url: path.join(dir, entry), source: 'Local file' });
     }
     return out;
   }

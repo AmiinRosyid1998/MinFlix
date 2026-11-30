@@ -851,8 +851,14 @@ function ytControlBar(): string {
         </div>
         <div class="ytbar__grp">
           <span class="ytbar__qual" id="ytqual" hidden></span>
-          <button class="ytpbtn" id="ytmute" title="${t('player.mute')}">&#x1F509;</button>
-          <input type="range" class="ytbar__vol" id="ytvol" min="0" max="100" value="100" />
+          <div class="volc" id="ytvolc">
+            <div class="volc__pop">
+              <div class="volc__track"><input type="range" class="volc__popvol" id="ytvolpop" min="0" max="100" value="100" /></div>
+              <button class="volc__popmute" id="ytpopmute" title="${t('player.mute')}">&#x1F509;</button>
+            </div>
+            <button class="ytpbtn" id="ytmute" title="${t('player.mute')}">&#x1F509;</button>
+            <input type="range" class="ytbar__vol volc__inline" id="ytvol" min="0" max="100" value="100" />
+          </div>
         </div>
       </div>
     </div>`;
@@ -904,7 +910,21 @@ function wireYtControls(content: HTMLElement): void {
   content.querySelector('#ytnext')?.addEventListener('click', () => ctl('next'));
   content.querySelector('#ytback10')?.addEventListener('click', () => ctl('rel', -10));
   content.querySelector('#ytfwd10')?.addEventListener('click', () => ctl('rel', 10));
-  content.querySelector('#ytmute')?.addEventListener('click', () => ctl('mute'));
+  const ytVolc = content.querySelector('#ytvolc') as HTMLElement | null;
+  const ytInlineVol = content.querySelector('#ytvol') as HTMLInputElement | null;
+  const ytPopVol = content.querySelector('#ytvolpop') as HTMLInputElement | null;
+  // Narrow panel hides the inline slider → the speaker opens a vertical pop-up
+  // instead of muting; wide keeps the one-click mute.
+  content.querySelector('#ytmute')?.addEventListener('click', (e) => {
+    if (ytInlineVol && getComputedStyle(ytInlineVol).display === 'none') {
+      e.stopPropagation();
+      ytVolc?.classList.toggle('open');
+    } else {
+      ctl('mute');
+    }
+  });
+  ytPopVol?.addEventListener('input', () => { ctl('vol', Number(ytPopVol.value)); if (ytInlineVol) ytInlineVol.value = ytPopVol.value; });
+  content.querySelector('#ytpopmute')?.addEventListener('click', (e) => { e.stopPropagation(); ctl('mute'); });
   const seek = content.querySelector('#ytseek') as HTMLInputElement;
   seek?.addEventListener('input', () => {
     ytSeeking = true;
@@ -913,7 +933,7 @@ function wireYtControls(content: HTMLElement): void {
   });
   seek?.addEventListener('change', () => { ctl('seek', Number(seek.value)); ytSeeking = false; });
   const vol = content.querySelector('#ytvol') as HTMLInputElement;
-  vol?.addEventListener('input', () => ctl('vol', Number(vol.value)));
+  vol?.addEventListener('input', () => { ctl('vol', Number(vol.value)); if (ytPopVol) ytPopVol.value = vol.value; });
   content.querySelector('#ytplhead')?.addEventListener('click', () => {
     ytListOpen = !ytListOpen;
     const list = content.querySelector('#ytup') as HTMLElement;
@@ -963,8 +983,13 @@ function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number;
     const time = app.querySelector('#yttime'); if (time) time.textContent = `${fmtTime(s.t)} / ${fmtTime(s.d)}`;
     const pp = app.querySelector('#ytpp'); if (pp) pp.innerHTML = s.paused ? '&#x25B6;' : '&#x23F8;';
     const vol = app.querySelector('#ytvol') as HTMLInputElement | null;
-    if (vol && document.activeElement !== vol) vol.value = String(s.muted ? 0 : Math.round(s.vol));
-    const mute = app.querySelector('#ytmute'); if (mute) mute.innerHTML = (s.muted || s.vol === 0) ? '&#x1F507;' : '&#x1F509;';
+    const volpop = app.querySelector('#ytvolpop') as HTMLInputElement | null;
+    const shown = String(s.muted ? 0 : Math.round(s.vol));
+    if (vol && document.activeElement !== vol) vol.value = shown;
+    if (volpop && document.activeElement !== volpop) volpop.value = shown;
+    const muteIcon = (s.muted || s.vol === 0) ? '&#x1F507;' : '&#x1F509;';
+    const mute = app.querySelector('#ytmute'); if (mute) mute.innerHTML = muteIcon;
+    const popmute = app.querySelector('#ytpopmute'); if (popmute) popmute.innerHTML = muteIcon;
     const qual = app.querySelector('#ytqual') as HTMLElement | null;
     if (qual) { const ql = ytQualityLabel(s.q); qual.textContent = ql; qual.hidden = !ql; }
   }
@@ -985,6 +1010,7 @@ function updateMirrorStatus(stateName: string, message?: string): void {
   if (stateName === 'live') { el.hidden = true; return; }
   el.hidden = false;
   const msg = stateName === 'nobrowser' ? t('yt.mirrorNoBrowser')
+    : stateName === 'blocked' ? (message || t('yt.errGeneric'))
     : stateName === 'error' ? `${t('yt.mirrorError')}${message ? ` (${message})` : ''}`
     : t('yt.mirrorStart');
   const spin = stateName === 'starting';
@@ -1329,6 +1355,10 @@ applySubSize();
 // stale frames/positions piles up and then races when we come back.
 document.addEventListener('visibilitychange', () => {
   if (ytActive) send({ type: 'ytVisible', visible: document.visibilityState === 'visible' });
+});
+// Close any open volume pop-up when clicking elsewhere.
+document.addEventListener('click', (e) => {
+  document.querySelectorAll('.volc.open').forEach((el) => { if (!el.contains(e.target as Node)) el.classList.remove('open'); });
 });
 send({ type: 'ready' });
 send({ type: 'setLang', lang: state.lang });

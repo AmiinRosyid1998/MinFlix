@@ -100,6 +100,7 @@ export class StremioService {
             lang: s.lang,
             label: langLabel(s.lang),
             url: s.url,
+            source: a.name,
           }));
         } catch {
           return [] as SubtitleOption[];
@@ -122,6 +123,7 @@ function normalizeStream(s: RawStream, source: string, i: number): StreamOption 
     lang: x.lang,
     label: langLabel(x.lang),
     url: x.url,
+    source,
   }));
   return {
     key: `${source}-${i}`,
