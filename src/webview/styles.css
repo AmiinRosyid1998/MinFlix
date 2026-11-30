@@ -109,6 +109,16 @@ body {
 }
 .select:focus-visible { outline: 1px solid var(--accent); }
 
+.localbtn {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+  background: var(--surface); color: var(--fg); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 5px 10px; font-family: inherit;
+  font-size: 12px; font-weight: 500; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.localbtn:hover { border-color: var(--accent); background: var(--btn-bg); color: var(--btn-fg); }
+.localbtn:focus-visible { outline: 1px solid var(--accent); }
+
 /* ---- section head ---- */
 .content { display: flex; flex-direction: column; gap: var(--s3); flex: 1; }
 .section__title {

@@ -326,6 +326,7 @@ function mountShell(): void {
       <select class="select" id="catalog">
         ${CATALOG_IDS.map((id) => `<option value="${id}" ${state.catalogId === id ? 'selected' : ''}>${esc(catalogLabel(id))}</option>`).join('')}
       </select>
+      <button class="localbtn" id="localfile" title="${t('film.localFileHint')}">&#x1F4C2; ${t('film.localFile')}</button>
     </div>
     <div class="ytnav" id="ytnav" ${state.section === 'youtube' ? '' : 'hidden'}>
       <button class="ytnav__btn" data-ytnav="home">&#x1F3E0; ${t('yt.nav.home')}</button>
@@ -353,6 +354,7 @@ function mountShell(): void {
 
   app.querySelector('#brand')?.addEventListener('click', () => { search.value = ''; goFilmHome(); });
   app.querySelector('#popout')?.addEventListener('click', () => send({ type: 'openInEditor' }));
+  app.querySelector('#localfile')?.addEventListener('click', () => send({ type: 'openLocalFile' }));
   app.querySelector('#settings')?.addEventListener('click', openSettings);
 
   app.querySelector('#sectiontabs')?.addEventListener('click', (e) => {

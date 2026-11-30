@@ -178,4 +178,5 @@ export type ClientMessage =
   | { type: 'ytAddHistory'; video: YtVideo }
   | { type: 'ytGetHistory' }
   | { type: 'ytClearHistory' }
-  | { type: 'openInEditor' };
+  | { type: 'openInEditor' }
+  | { type: 'openLocalFile' };

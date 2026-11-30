@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
+import * as path from 'path';
 import { ServerManager } from '../host/serverManager';
 import { StremioService } from '../host/stremioService';
 import { AddonStore } from '../host/addonStore';
@@ -10,7 +12,10 @@ import { PlaybackLock } from '../host/playbackLock';
 import { searchYouTube, trendingYouTube, relatedYouTube, setYtLog } from '../host/youtube';
 import { getText } from '../host/http';
 import { t, setLang } from '../common/i18n';
-import type { HostMessage, ClientMessage, StreamOption, Playback } from '../common/types';
+import type { HostMessage, ClientMessage, StreamOption, SubtitleOption, Playback } from '../common/types';
+
+// Video containers offered in the local-file picker (ffmpeg reads all of these).
+const LOCAL_VIDEO_EXTS = ['mp4', 'mkv', 'avi', 'mov', 'webm', 'm4v', 'ts', 'flv', 'wmv', 'mpg', 'mpeg', '3gp', 'ogv'];
 
 // Reliable public-domain test asset (verified playable in-browser).
 const TEST_STREAM = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
@@ -281,8 +286,13 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'getSubtitleText':
           try {
-            await this.server.ensureStarted();
-            const vtt = await getText(this.server.subtitlesVttUrl(m.url));
+            let vtt: string;
+            if (/^https?:\/\//i.test(m.url)) {
+              await this.server.ensureStarted();
+              vtt = await getText(this.server.subtitlesVttUrl(m.url));
+            } else {
+              vtt = this.localSubtitleVtt(m.url); // sidecar file next to a local video
+            }
             post({ type: 'subtitleText', trackId: m.trackId, vtt });
           } catch (e) {
             fail('subtitle', e);
@@ -290,6 +300,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'saveProgress': {
           this.playPos = m.position; // keep the cross-window lock's position fresh
+          if (m.id.startsWith('local:')) break; // local files aren't tracked in Continue Watching
           const prev = this.progress.get(m.id);
           const stream = this.lastResolve?.id === m.id ? this.lastResolve.stream : prev?.stream;
           await this.progress.set({
@@ -422,10 +433,69 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'openInEditor':
           this.openInEditor();
           break;
+        case 'openLocalFile':
+          try {
+            await this.openLocalFile();
+          } catch (e) {
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
       }
     });
 
     this.ctx.subscriptions.push(sub, recv);
+  }
+
+  /** Pick a video file from disk and play it through the same transcode→HLS path. */
+  private async openLocalFile(): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      openLabel: t('host.localOpenBtn'),
+      title: t('host.localDialogTitle'),
+      filters: { Video: LOCAL_VIDEO_EXTS, 'All files': ['*'] },
+    });
+    const file = picked?.[0];
+    if (!file) return; // user cancelled the dialog
+    const fsPath = file.fsPath;
+    const name = path.basename(fsPath, path.extname(fsPath));
+
+    const stream: StreamOption = {
+      key: `local:${fsPath}`,
+      title: name,
+      source: 'Local',
+      url: fsPath, // ffmpeg reads the path directly (transcoder skips http reconnect args)
+      subtitles: this.findSidecarSubs(fsPath),
+    };
+    this.lastResolve = { stream, metaType: 'movie', id: `local:${fsPath}`, title: name, forceReencode: false };
+    this.post({ type: 'playback', playback: await this.resolvePlayback(this.lastResolve, false, 0) });
+  }
+
+  /** Subtitle files sitting next to the video: name.srt/.vtt, or name.<lang>.srt/.vtt. */
+  private findSidecarSubs(videoPath: string): SubtitleOption[] {
+    const dir = path.dirname(videoPath);
+    const base = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
+    const out: SubtitleOption[] = [];
+    let entries: string[];
+    try { entries = fs.readdirSync(dir); } catch { return out; }
+    for (const entry of entries) {
+      const ext = path.extname(entry).toLowerCase();
+      if (ext !== '.srt' && ext !== '.vtt') continue;
+      const stem = path.basename(entry, path.extname(entry)).toLowerCase();
+      if (stem !== base && !stem.startsWith(base + '.')) continue; // belongs to this video?
+      const tail = stem === base ? '' : stem.slice(base.length + 1); // "en" in movie.en.srt
+      out.push({ id: `local-sub:${entry}`, lang: tail || 'und', label: entry, url: path.join(dir, entry) });
+    }
+    return out;
+  }
+
+  /** Read a local .srt/.vtt sidecar and return WebVTT text (the webview can't fetch disk paths). */
+  private localSubtitleVtt(file: string): string {
+    const raw = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    if (path.extname(file).toLowerCase() === '.vtt') {
+      return /^WEBVTT/.test(raw.trimStart()) ? raw : `WEBVTT\n\n${raw}`;
+    }
+    // SRT → VTT: only the millisecond separator differs (comma → dot); cue indices are tolerated.
+    return `WEBVTT\n\n${raw.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`;
   }
 
   private async resolvePlayback(
@@ -457,7 +527,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       seekTime,
     );
 
-    const addonSubs = await this.stremio.getSubtitles(metaType, id).catch(() => []);
+    // Local files have no catalog id — only their sidecar subtitles, no addon lookup.
+    const addonSubs = id.startsWith('local:') ? [] : await this.stremio.getSubtitles(metaType, id).catch(() => []);
     const subtitles = [...(stream.subtitles ?? []), ...addonSubs];
 
     // ffprobe can read a wrong/short duration on a barely-buffered torrent; fall
