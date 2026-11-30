@@ -92,7 +92,7 @@ export class YtMirror {
     }, this.sessionId).catch(() => {});
   }
 
-  async play(id: string, start = 0): Promise<void> {
+  async play(id: string, start = 0, queue?: string[], qi = 0): Promise<void> {
     this.onState?.('starting');
     try {
       await this.ensure();
@@ -115,7 +115,13 @@ export class YtMirror {
       // the full watch page gets anti-bot "tombstone" URLs (fake far-future expiry,
       // non-resolving CDN host) in this automated, cookieless context.
       const base = await this.ensureEmbedServer();
-      const url = `${base}/?v=${encodeURIComponent(id)}${start > 1 ? `&t=${Math.floor(start)}` : ''}`;
+      // On a hand-off, load the EXACT queue (ids from the current index onward) as a
+      // fixed playlist so the taking-over window shows the same Up next; a fresh play
+      // passes no queue and the embed uses the RD Mix radio.
+      // videoId plays the current item; the playlist carries the items AFTER it.
+      const tail = Array.isArray(queue) && queue.length ? queue.slice(Math.max(0, qi) + 1).filter((v) => /^[A-Za-z0-9_-]{11}$/.test(v)) : [];
+      const plParam = tail.length >= 1 ? `&pl=${encodeURIComponent(tail.join(','))}` : '';
+      const url = `${base}/?v=${encodeURIComponent(id)}${start > 1 ? `&t=${Math.floor(start)}` : ''}${plParam}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
@@ -383,8 +389,9 @@ export class YtMirror {
         const raw = q.get('v') ?? '';
         const id = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '';
         const t = Math.max(0, Math.floor(Number(q.get('t')) || 0));
+        const pl = (q.get('pl') ?? '').split(',').filter((v) => /^[A-Za-z0-9_-]{11}$/.test(v)).slice(0, 50);
         res.writeHead(id ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(id ? embedPage(id, t) : 'bad id');
+        res.end(id ? embedPage(id, t, pl) : 'bad id');
       });
       server.on('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -659,9 +666,12 @@ const WATCH_BOOTSTRAP = `(function(){
   }catch(_){}};
 })();`;
 
-function embedPage(id: string, start = 0): string {
+function embedPage(id: string, start = 0, pl: string[] = []): string {
   // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host
   // can drive it and read state over CDP: window.__ytCtl(cmd,arg) + __ytState().
+  // With a fixed playlist (pl, e.g. a handed-over queue) load that exact list; else
+  // seed an RD Mix radio from the video.
+  const listVar = pl.length >= 1 ? `playlist:${JSON.stringify(pl.join(','))}` : `list:'RD'+ID,index:0`;
   return `<!doctype html><html><head><meta charset="utf-8" />
 <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#player{position:fixed;inset:0;width:100%;height:100%}</style>
 </head><body>
@@ -672,7 +682,7 @@ var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:''
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID,index:0${start > 0 ? `,start:${start}` : ''}},
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,${listVar}${start > 0 ? `,start:${start}` : ''}},
     events:{
       onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
       onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);S.st=e.data;if(e.data===1)S.err=0;},

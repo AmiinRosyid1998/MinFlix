@@ -85,6 +85,16 @@ export class PlaybackLock {
     this.write({ ...f, id: this.current.id, title: this.current.title, resume: this.current.resume, heartbeat: Date.now() });
   }
 
+  /** Update just the resume payload (e.g. the current queue) without changing id/title. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  updateResume(resume: any): void {
+    if (!this.playing || !this.current) return;
+    this.current = { ...this.current, resume };
+    const f = this.read();
+    if (!f || f.owner !== this.windowId) return;
+    this.write({ ...f, resume, heartbeat: Date.now() });
+  }
+
   release(): void {
     this.playing = false;
     this.current = undefined;
