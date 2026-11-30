@@ -169,6 +169,9 @@ export class YtMirror {
     try {
       const p = spawn(browser, [
         `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+        // Force an on-screen, centred window — the profile otherwise restores the
+        // hidden player's offscreen (-32000) position.
+        '--window-position=260,140', '--window-size=1080,780',
         '--new-window', url,
       ], { detached: true, stdio: 'ignore' });
       p.unref();
