@@ -33,6 +33,7 @@ export class YtMirror {
   private active = false; // a video is playing (used to scope pause/resume on hide)
   private currentId?: string;     // the video id currently requested
   private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (persists per Chrome)
+  private fellBack = false;       // this id already switched from the embed to the watch page
   // Persistent Chrome profile: cookies + consent accumulate across sessions so
   // YouTube treats the hidden Chrome as a returning visitor (far fewer "an error
   // occurred" blocks) instead of a brand-new anonymous client every launch.
@@ -96,6 +97,7 @@ export class YtMirror {
     try {
       await this.ensure();
       this.currentId = id;
+      this.fellBack = false;
       await this.cmd('Emulation.setDeviceMetricsOverride', {
         width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
@@ -123,6 +125,56 @@ export class YtMirror {
     } catch (e) {
       this.log('play error: ' + (e instanceof Error ? e.message : String(e)));
       this.onState?.('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** The embed refused this video (embedding disabled) — can we still try the watch page? */
+  canFallback(): boolean {
+    return !!this.sessionId && !!this.currentId && !this.fellBack;
+  }
+
+  /** Reload the current id as the full youtube.com/watch page. Only useful for an
+   *  embed-disabled video, and only actually plays if the profile is signed in
+   *  (otherwise YouTube serves anti-bot tombstone URLs). */
+  async playWatchPageFallback(start = 0): Promise<void> {
+    if (!this.sessionId || !this.currentId || this.fellBack) return;
+    this.fellBack = true;
+    const id = this.currentId;
+    this.log(`embed disabled → watch page fallback for ${id}`);
+    if (!this.watchScriptId) {
+      const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
+      this.watchScriptId = r?.result?.identifier as string | undefined;
+    }
+    const t = start > 1 ? `&t=${Math.floor(start)}` : '';
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
+    await this.cmd('Page.navigate', { url }, this.sessionId).catch(() => {});
+    this.lastQueueKey = '';
+  }
+
+  /** Open a NORMAL visible Chrome window on the persistent profile so the user can
+   *  sign in to YouTube. Signing in makes the profile trusted, which is what lets
+   *  the watch page play embed-disabled videos. The user types their own password;
+   *  we only open the Google sign-in page and never touch credentials. */
+  async signInWindow(): Promise<void> {
+    const browser = findBrowser();
+    if (!browser) { this.onState?.('nobrowser'); throw new Error('Chrome/Edge not found'); }
+    // Release the persistent profile: stop our hidden Chrome so the login window owns it.
+    try { this.ws?.close(); } catch { /* ignore */ }
+    this.ws = undefined; this.sessionId = undefined; this.screencasting = false; this.active = false;
+    this.killProc();
+    await new Promise((r) => setTimeout(r, 400)); // let the lock release
+    const profile = path.join(this.storageDir, YtMirror.PERSIST_PROFILE);
+    const url = 'https://accounts.google.com/ServiceLogin?continue=' + encodeURIComponent('https://www.youtube.com/');
+    this.log('opening sign-in window');
+    try {
+      const p = spawn(browser, [
+        `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+        '--new-window', url,
+      ], { detached: true, stdio: 'ignore' });
+      p.unref();
+    } catch (e) {
+      this.log('sign-in launch failed: ' + (e instanceof Error ? e.message : String(e)));
+      throw e;
     }
   }
 

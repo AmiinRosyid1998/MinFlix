@@ -176,6 +176,7 @@ export type ClientMessage =
   | { type: 'ytControl'; cmd: string; arg?: number }
   | { type: 'ytResize'; width: number; height: number }
   | { type: 'ytVisible'; visible: boolean }
+  | { type: 'ytSignIn' }
   | { type: 'ytStop' }
   | { type: 'openUrl'; url: string }
   | { type: 'ytAddHistory'; video: YtVideo }

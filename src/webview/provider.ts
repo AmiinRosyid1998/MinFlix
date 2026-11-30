@@ -123,7 +123,14 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           this.lastYtErr = err;
           if (err) {
             this.ytChannel.appendLine(`[mirror] player error code ${err}`);
-            this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
+            if ((err === 101 || err === 150) && this.ytMirror?.canFallback()) {
+              // Embedding disabled → retry on the full watch page (plays only if the
+              // profile is signed in; otherwise it reports the error again → blocked).
+              this.post({ type: 'ytMirror', state: 'starting' });
+              void this.ytMirror.playWatchPageFallback(this.playPos);
+            } else {
+              this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
+            }
           } else {
             this.post({ type: 'ytMirror', state: 'live' }); // recovered → hide overlay
           }
@@ -457,6 +464,14 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'ytStop':
           void this.ytMirror?.stop();
           this.lock.releaseIfKind('youtube'); // don't drop a film lock that already took over
+          break;
+        case 'ytSignIn':
+          try {
+            await this.ensureMirror().signInWindow();
+            post({ type: 'toast', message: t('yt.signInOpened') });
+          } catch {
+            post({ type: 'toast', message: t('yt.mirrorNoBrowser') });
+          }
           break;
         case 'openUrl':
           if (/^https?:\/\//i.test(m.url)) void vscode.env.openExternal(vscode.Uri.parse(m.url));

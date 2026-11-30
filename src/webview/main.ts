@@ -339,6 +339,7 @@ function mountShell(): void {
     <div class="ytnav" id="ytnav" ${state.section === 'youtube' ? '' : 'hidden'}>
       <button class="ytnav__btn" data-ytnav="home">&#x1F3E0; ${t('yt.nav.home')}</button>
       <button class="ytnav__btn" data-ytnav="history">&#x1F550; ${t('yt.nav.history')}</button>
+      <button class="ytnav__btn" id="ytsignin" title="${t('yt.signIn')}">&#x1F464; ${t('yt.signIn')}</button>
     </div>
     <div class="handoff" id="handoffbar" hidden></div>
     <main id="content" class="content"></main>
@@ -371,7 +372,9 @@ function mountShell(): void {
   });
   app.querySelector('#ytnav')?.addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement).closest('.ytnav__btn') as HTMLElement | null;
-    if (btn) switchYtNav(btn.dataset.ytnav as 'home' | 'history');
+    if (!btn) return;
+    if (btn.id === 'ytsignin') send({ type: 'ytSignIn' });
+    else switchYtNav(btn.dataset.ytnav as 'home' | 'history');
   });
 
   app.querySelector('#segment')?.addEventListener('click', (e) => {
