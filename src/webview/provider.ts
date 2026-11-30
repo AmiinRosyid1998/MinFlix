@@ -137,21 +137,23 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
         }
         // Stall detector: the embed can't skip ads (cross-origin iframe), so an ad
-        // that errors/stalls freezes content time while the player still reports
-        // PLAYING. If it's frozen ~10s, switch to the full watch page, where the
-        // bootstrap skips ads. Buffering (state 3) and pauses don't count.
+        // that errors or runs long freezes content time. The error state is NOT
+        // reported as PLAYING, so trigger whenever the position is frozen and the
+        // player isn't user-paused (2) or ended (0) — i.e. it *should* be moving.
+        // After ~8s frozen, switch to the full watch page, where the bootstrap skips
+        // ads. A normally-playing video advances its position, so it never trips.
         const st = typeof s.st === 'number' ? s.st : -1;
-        if (st === 1 && this.ytMirror?.canFallback()) {
-          const pos = Math.floor(typeof s.t === 'number' ? s.t : 0);
+        const pos = Math.floor(typeof s.t === 'number' ? s.t : 0);
+        if (st !== 2 && st !== 0 && this.ytMirror?.canFallback()) {
           if (pos !== this.ytStallPos) { this.ytStallPos = pos; this.ytStallSince = Date.now(); }
-          else if (this.ytStallSince && Date.now() - this.ytStallSince > 10000) {
-            this.ytChannel.appendLine('[mirror] embed stalled ~10s while playing (likely an ad) → watch page');
+          else if (this.ytStallSince && Date.now() - this.ytStallSince > 8000) {
+            this.ytChannel.appendLine('[mirror] embed stalled ~8s (ad/error) → watch page');
             this.post({ type: 'ytMirror', state: 'starting' });
             this.ytStallSince = 0;
             void this.ytMirror.playWatchPageFallback(this.playPos);
           }
         } else {
-          this.ytStallPos = Math.floor(typeof s.t === 'number' ? s.t : 0);
+          this.ytStallPos = pos;
           this.ytStallSince = Date.now();
         }
         if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
