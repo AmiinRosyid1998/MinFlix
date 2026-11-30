@@ -136,7 +136,7 @@ export type HostMessage =
   | { type: 'ytFrame'; data: string; w: number; h: number; seq: number }
   | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error' | 'blocked'; message?: string }
   | { type: 'ytAccount'; name: string | null }
-  | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }
+  | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string; st?: number }
   | { type: 'ytQueue'; items: YtVideo[]; current: number }
   | { type: 'ytResume'; id: string; title: string; start: number }
   | { type: 'handoff'; state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number }

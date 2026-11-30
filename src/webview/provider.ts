@@ -139,6 +139,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         this.post({
           type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
           vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '', q: s.q ?? '',
+          st: typeof s.st === 'number' ? s.st : -1,
         });
       };
       mirror.onQueue = (items, current) => this.post({

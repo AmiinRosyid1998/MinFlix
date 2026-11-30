@@ -692,10 +692,10 @@ var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:''
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID${start > 0 ? `,start:${start}` : ''}},
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1${start > 0 ? `,start:${start}` : ''}},
     events:{
       onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
-      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);if(e.data===1)S.err=0;},
+      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);S.st=e.data;if(e.data===1)S.err=0;},
       onError:function(e){S.err=e.data||0;}
     }
   });

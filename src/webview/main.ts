@@ -100,6 +100,12 @@ let ytListOpen = true;             // up-next panel expanded (open by default)
 let ytLastPaused = true;
 let ytQueueItems: YtVideo[] = [];  // the real Mix queue (from the player)
 let ytQueueCurrent = -1;           // index of the now-playing item
+let ytAdvancedFrom = '';           // id we already auto-advanced from (avoid repeats)
+// Auto-play the first related video ("Up next"). Used for next + on-ended.
+function playNextRelated(): void {
+  const next = state.yt.upNext.find((x) => x.id !== ytPlayingId);
+  if (next) openYtWatch(next);
+}
 let ytMiniEl: HTMLElement | null = null;
 let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
 let ytTakeoverStart = 0; // resume position (s) for the next ytPlay, when taking over
@@ -224,7 +230,7 @@ function expandMini(): void {
 }
 function startPlayback(v: YtVideo): void {
   ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
-  ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
+  ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true; ytAdvancedFrom = '';
   const start = ytTakeoverStart; ytTakeoverStart = 0;
   send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined });
 }
@@ -917,8 +923,8 @@ function buildWatchDom(content: HTMLElement, yt: YtState): void {
 function wireYtControls(content: HTMLElement): void {
   const ctl = (cmd: string, arg?: number): void => send({ type: 'ytControl', cmd, arg });
   content.querySelector('#ytpp')?.addEventListener('click', () => ctl(ytLastPaused ? 'play' : 'pause'));
-  content.querySelector('#ytprev')?.addEventListener('click', () => ctl('prev'));
-  content.querySelector('#ytnext')?.addEventListener('click', () => ctl('next'));
+  content.querySelector('#ytprev')?.addEventListener('click', () => ctl('seek', 0)); // no Mix → restart
+  content.querySelector('#ytnext')?.addEventListener('click', () => playNextRelated());
   content.querySelector('#ytback10')?.addEventListener('click', () => ctl('rel', -10));
   content.querySelector('#ytfwd10')?.addEventListener('click', () => ctl('rel', 10));
   const ytVolc = content.querySelector('#ytvolc') as HTMLElement | null;
@@ -980,9 +986,15 @@ function ytQualityLabel(q?: string): string {
     default: return ''; // auto/unknown/empty → no badge
   }
 }
-function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }): void {
+function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string; st?: number }): void {
   if (!ytActive) return;
   ytLastPaused = s.paused;
+  // Player ENDED (state 0) → auto-play the next related video (once per video).
+  if (s.st === 0 && ytPlayingId && ytAdvancedFrom !== ytPlayingId) {
+    ytAdvancedFrom = ytPlayingId;
+    playNextRelated();
+    return;
+  }
   // Control-bar DOM only exists on the full watch screen.
   const seek = app.querySelector('#ytseek') as HTMLInputElement | null;
   if (seek) {
