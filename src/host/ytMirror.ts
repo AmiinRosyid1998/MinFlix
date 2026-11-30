@@ -388,7 +388,9 @@ export class YtMirror {
         '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
         '--disable-background-timer-throttling',
         '--window-position=-32000,-32000', '--window-size=1280,760',
-        'about:blank',
+        // Open the page as an --app window (created by Chrome itself) instead of a
+        // positional tab, so we can attach to it rather than CDP-creating a target.
+        '--app=about:blank',
       ];
       const proc = spawn(browser, args, { stdio: ['ignore', 'ignore', 'pipe'] });
       this.proc = proc;
@@ -411,6 +413,23 @@ export class YtMirror {
     });
   }
 
+  /** Attach to the page the --app window opened (retrying as it may lag the ws). */
+  private async attachToAppPage(): Promise<string> {
+    for (let i = 0; i < 40; i++) {
+      const t = await this.cmd('Target.getTargets', {}).catch(() => undefined);
+      const page = ((t?.result?.targetInfos || []) as Json[]).find((x) => x.type === 'page' && x.url !== undefined);
+      if (page) {
+        const a = await this.cmd('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+        return a.result.sessionId as string;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    // Fallback: no app page appeared → create one (previous behaviour).
+    const t = await this.cmd('Target.createTarget', { url: 'about:blank' });
+    const a = await this.cmd('Target.attachToTarget', { targetId: t.result.targetId as string, flatten: true });
+    return a.result.sessionId as string;
+  }
+
   private connect(wsUrl: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(wsUrl, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
@@ -419,10 +438,10 @@ export class YtMirror {
       ws.on('open', () => {
         void (async () => {
           try {
-            const t = await this.cmd('Target.createTarget', { url: 'about:blank' });
-            const targetId = t.result.targetId as string;
-            const a = await this.cmd('Target.attachToTarget', { targetId, flatten: true });
-            this.sessionId = a.result.sessionId as string;
+            // Attach to the --app window's existing page (created by Chrome's launch,
+            // not by CDP). A CDP-created target can be treated as automated and get
+            // throttled/broken video streams; a normally-opened page is not.
+            this.sessionId = await this.attachToAppPage();
             await this.cmd('Page.enable', {}, this.sessionId);
             // Diagnostics: surface YouTube's own error/exception logs to the output
             // channel so a playback failure shows its real cause (not a guess).
