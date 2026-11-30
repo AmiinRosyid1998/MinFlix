@@ -108,17 +108,12 @@ export class YtMirror {
       // navigation swaps renderer processes and briefly detaches the session —
       // starting the cast first makes it survive that swap.
       if (!this.screencasting) await this.startScreencast();
-      // Play the REAL youtube.com/watch page (not the IFrame embed). The embed
-      // refuses embed-disabled videos and mishandles ads; the full page plays them
-      // normally (ads load in the persistent profile) — this is how other VS Code
-      // YouTube players work. An injected bootstrap fills the frame and exposes the
-      // same __ytCtl/__ytState/__ytQueue hooks, driving the page's movie_player.
-      if (!this.watchScriptId) {
-        const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
-        this.watchScriptId = r?.result?.identifier as string | undefined;
-      }
-      const t = start > 1 ? `&t=${Math.floor(start)}` : '';
-      const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
+      // Play via the IFrame EMBED (a localhost page that frames youtube.com/embed).
+      // The embed is a trusted YouTube surface that still serves real streams here;
+      // the full watch page gets anti-bot "tombstone" URLs (fake far-future expiry,
+      // non-resolving CDN host) in this automated, cookieless context.
+      const base = await this.ensureEmbedServer();
+      const url = `${base}/?v=${encodeURIComponent(id)}${start > 1 ? `&t=${Math.floor(start)}` : ''}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
