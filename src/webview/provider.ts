@@ -210,6 +210,18 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Read the signed-in Google account name from the persistent profile and push it. */
+  private postYtAccount(): void {
+    let name: string | null = null;
+    try {
+      const pref = path.join(this.ctx.globalStorageUri.fsPath, 'yt-profile', 'Default', 'Preferences');
+      const j = JSON.parse(fs.readFileSync(pref, 'utf8')) as { account_info?: Array<{ full_name?: string; email?: string }> };
+      const acc = j.account_info?.[0];
+      name = (acc?.full_name || acc?.email) ?? null;
+    } catch { name = null; }
+    this.post({ type: 'ytAccount', name });
+  }
+
   private post(msg: HostMessage): void {
     this.view?.webview.postMessage(msg);
     this.panel?.webview.postMessage(msg);
@@ -239,6 +251,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       switch (m.type) {
         case 'ready': {
           this.ytHidden = false; // a fresh webview is on-screen
+          this.postYtAccount();
           post({ type: 'serverStatus', state: this.server.state });
           const mine = this.lock.read();
           if (mine && mine.owner === this.lock.windowId) {
@@ -472,6 +485,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           } catch {
             post({ type: 'toast', message: t('yt.mirrorNoBrowser') });
           }
+          break;
+        case 'getYtAccount':
+          this.postYtAccount();
           break;
         case 'openUrl':
           if (/^https?:\/\//i.test(m.url)) void vscode.env.openExternal(vscode.Uri.parse(m.url));

@@ -482,6 +482,7 @@ body {
 }
 .ytnav__btn:hover { color: var(--fg); border-color: var(--accent); }
 .ytnav__btn.is-active { color: var(--fg); border-color: var(--accent); background: var(--surface-2); }
+.ytnav__signin { margin-left: auto; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---- YouTube grid + cards ---- */
 .ytgrid { display: grid; grid-template-columns: 1fr; gap: var(--s3); }

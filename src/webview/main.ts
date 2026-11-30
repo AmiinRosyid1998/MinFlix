@@ -89,6 +89,10 @@ function openExternal(url: string): void { send({ type: 'openUrl', url }); }
 // canvas survives up-next re-renders).
 let ytStream: YtStream | null = null;
 let ytActive = false;              // a mirror session is live (watch screen or minimized)
+let ytAccountName: string | null = null; // signed-in YouTube account, null if signed out
+function ytSignInLabel(): string {
+  return ytAccountName ? `&#x1F464; ${esc(ytAccountName)}` : `&#x1F464; ${t('yt.signIn')}`;
+}
 let ytPlayingId = '';              // the video actually playing (Mix may auto-advance)
 let ytNowPlaying: YtVideo | null = null;
 let ytSeeking = false;             // user is dragging the seekbar
@@ -339,7 +343,7 @@ function mountShell(): void {
     <div class="ytnav" id="ytnav" ${state.section === 'youtube' ? '' : 'hidden'}>
       <button class="ytnav__btn" data-ytnav="home">&#x1F3E0; ${t('yt.nav.home')}</button>
       <button class="ytnav__btn" data-ytnav="history">&#x1F550; ${t('yt.nav.history')}</button>
-      <button class="ytnav__btn" id="ytsignin" title="${t('yt.signIn')}">&#x1F464; ${t('yt.signIn')}</button>
+      <button class="ytnav__btn ytnav__signin" id="ytsignin" title="${t('yt.signIn')}">${ytSignInLabel()}</button>
     </div>
     <div class="handoff" id="handoffbar" hidden></div>
     <main id="content" class="content"></main>
@@ -373,8 +377,12 @@ function mountShell(): void {
   app.querySelector('#ytnav')?.addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement).closest('.ytnav__btn') as HTMLElement | null;
     if (!btn) return;
-    if (btn.id === 'ytsignin') send({ type: 'ytSignIn' });
-    else switchYtNav(btn.dataset.ytnav as 'home' | 'history');
+    if (btn.id === 'ytsignin') {
+      send({ type: 'ytSignIn' });
+      // the account name lands once the user finishes signing in — poll for a bit.
+      let tries = 0;
+      const iv = setInterval(() => { send({ type: 'getYtAccount' }); if (++tries > 30 || ytAccountName) clearInterval(iv); }, 3000);
+    } else switchYtNav(btn.dataset.ytnav as 'home' | 'history');
   });
 
   app.querySelector('#segment')?.addEventListener('click', (e) => {
@@ -1309,6 +1317,12 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
     case 'ytMirror':
       updateMirrorStatus(msg.state, msg.message);
       break;
+    case 'ytAccount': {
+      ytAccountName = msg.name;
+      const b = app.querySelector('#ytsignin') as HTMLElement | null;
+      if (b) b.innerHTML = ytSignInLabel();
+      break;
+    }
     case 'ytPlayerState':
       updatePlayerUI(msg);
       break;

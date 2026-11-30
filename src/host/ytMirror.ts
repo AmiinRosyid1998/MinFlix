@@ -128,6 +128,18 @@ export class YtMirror {
     }
   }
 
+  /** The signed-in Google account's name/email, read from the profile (no network). */
+  accountName(): string | undefined {
+    try {
+      const pref = path.join(this.storageDir, YtMirror.PERSIST_PROFILE, 'Default', 'Preferences');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const j = JSON.parse(fs.readFileSync(pref, 'utf8')) as any;
+      const acc = Array.isArray(j?.account_info) ? j.account_info[0] : undefined;
+      const name = acc?.full_name || acc?.email;
+      return typeof name === 'string' && name ? name : undefined;
+    } catch { return undefined; }
+  }
+
   /** The embed refused this video (embedding disabled) — can we still try the watch page? */
   canFallback(): boolean {
     return !!this.sessionId && !!this.currentId && !this.fellBack;
