@@ -45,6 +45,8 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
   private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
   private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
+  private ytStallPos = -1; // last embed content position seen (for the stall detector)
+  private ytStallSince = 0; // when the embed position last advanced
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
@@ -126,13 +128,31 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
               // watch page. If that's also blocked (truly age-restricted), it reports
               // the error again and this branch shows the message (canFallback is false).
               this.post({ type: 'ytMirror', state: 'starting' }); // spinner over the "unavailable" frame
-              void this.ytMirror.playWatchPageFallback();
+              void this.ytMirror.playWatchPageFallback(this.playPos);
             } else {
               this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
             }
           } else {
             this.post({ type: 'ytMirror', state: 'live' }); // recovered → hide overlay
           }
+        }
+        // Stall detector: the embed can't skip ads (cross-origin iframe), so an ad
+        // that errors/stalls freezes content time while the player still reports
+        // PLAYING. If it's frozen ~10s, switch to the full watch page, where the
+        // bootstrap skips ads. Buffering (state 3) and pauses don't count.
+        const st = typeof s.st === 'number' ? s.st : -1;
+        if (st === 1 && this.ytMirror?.canFallback()) {
+          const pos = Math.floor(typeof s.t === 'number' ? s.t : 0);
+          if (pos !== this.ytStallPos) { this.ytStallPos = pos; this.ytStallSince = Date.now(); }
+          else if (this.ytStallSince && Date.now() - this.ytStallSince > 10000) {
+            this.ytChannel.appendLine('[mirror] embed stalled ~10s while playing (likely an ad) → watch page');
+            this.post({ type: 'ytMirror', state: 'starting' });
+            this.ytStallSince = 0;
+            void this.ytMirror.playWatchPageFallback(this.playPos);
+          }
+        } else {
+          this.ytStallPos = Math.floor(typeof s.t === 'number' ? s.t : 0);
+          this.ytStallSince = Date.now();
         }
         if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
         this.post({
@@ -441,6 +461,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'ytPlay':
           this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
+          this.ytStallPos = -1; this.ytStallSince = 0; // reset the stall detector
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);

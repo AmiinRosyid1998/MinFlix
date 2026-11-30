@@ -136,14 +136,15 @@ export class YtMirror {
    * page's movie_player) and blows the player up to fill the frame. A genuinely
    * age-restricted video reports status != OK here, surfacing the real reason.
    */
-  async playWatchPageFallback(): Promise<void> {
+  async playWatchPageFallback(start = 0): Promise<void> {
     if (!this.sessionId || !this.currentId || this.fellBack) return;
     this.fellBack = true;
     const id = this.currentId;
-    this.log(`embed blocked → full watch page fallback for ${id}`);
+    this.log(`embed → full watch page fallback for ${id}${start > 0 ? ` @${Math.floor(start)}s` : ''}`);
     const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
     this.watchScriptId = r?.result?.identifier as string | undefined;
-    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}`;
+    const t = start > 1 ? `&t=${Math.floor(start)}` : '';
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
     await this.cmd('Page.navigate', { url }, this.sessionId).catch(() => {});
     this.lastQueueKey = '';
   }
@@ -564,6 +565,13 @@ const WATCH_BOOTSTRAP = `(function(){
   var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false};
   setInterval(function(){
     style();relocate();
+    // Auto-skip ads: click the skip button, else fast-forward the ad clip to its end.
+    try{var ap=mp();if(ap&&ap.classList&&ap.classList.contains('ad-showing')){
+      var sb=document.querySelector('.ytp-ad-skip-button-modern,.ytp-ad-skip-button,.ytp-skip-ad-button');
+      if(sb)sb.click();
+      var av=document.querySelector('video');
+      if(av&&av.duration&&isFinite(av.duration)){try{av.currentTime=av.duration;}catch(_){}}
+    }}catch(_){}
     try{var p=mp();if(p&&p.getCurrentTime){
       S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
       if(p.getVolume)S.vol=p.getVolume();if(p.isMuted)S.muted=p.isMuted();
@@ -598,7 +606,7 @@ function embedPage(id: string, start = 0): string {
 <div id="player"></div>
 <script>
 var ID=${JSON.stringify(id)};
-var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,ready:false};
+var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,st:-1,ready:false};
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
@@ -610,7 +618,7 @@ function onYouTubeIframeAPIReady(){
     }
   });
 }
-setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';}}catch(_){}},300);
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';S.st=player.getPlayerState?player.getPlayerState():-1;}}catch(_){}},300);
 window.__ytState=function(){return JSON.stringify(S);};
 window.__ytQueue=function(){try{return JSON.stringify({ids:player.getPlaylist()||[],qi:player.getPlaylistIndex()});}catch(_){return '{}';}};
 window.__ytCtl=function(cmd,arg){try{if(!player)return;
