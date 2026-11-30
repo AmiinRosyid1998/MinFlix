@@ -255,11 +255,11 @@ export class Player {
 
   private bind(): void {
     const v = this.video;
-    this.q('[data-el="big"]').addEventListener('click', () => this.toggle());
+    this.q('[data-el="big"]').addEventListener('click', () => { if (this.closePanels()) return; this.toggle(); });
     this.q('[data-el="play"]').addEventListener('click', () => this.toggle());
     this.q('[data-el="back"]').addEventListener('click', () => { this.destroy(); this.host.onBack(); });
 
-    v.addEventListener('click', () => this.toggle());
+    v.addEventListener('click', () => { if (this.closePanels()) return; this.toggle(); });
     v.addEventListener('play', () => this.setPlaying(true));
     v.addEventListener('pause', () => { this.setPlaying(false); this.saveProgress(true); });
     v.addEventListener('waiting', () => this.spinner(true));
@@ -422,6 +422,16 @@ export class Player {
   }
 
   // ---------- controls helpers ----------
+  /** Close any open overlay (subtitle menu / volume pop-up). Returns whether one
+   *  was open, so a background click dismisses the panel instead of toggling play. */
+  private closePanels(): boolean {
+    let closed = false;
+    const menu = this.q('[data-el="ccmenu"]');
+    if (!menu.hasAttribute('hidden')) { menu.setAttribute('hidden', ''); closed = true; }
+    this.root.querySelectorAll('.volc.open').forEach((el) => { el.classList.remove('open'); closed = true; });
+    return closed;
+  }
+
   private toggle(): void {
     if (this.video.paused) {
       this.video.muted = false; // the click is the user gesture that unlocks audio
