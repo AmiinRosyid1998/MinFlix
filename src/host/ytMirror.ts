@@ -486,7 +486,7 @@ function embedPage(id: string, start = 0): string {
 <div id="player"></div>
 <script>
 var ID=${JSON.stringify(id)};
-var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',ready:false};
+var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',ready:false};
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
@@ -497,7 +497,7 @@ function onYouTubeIframeAPIReady(){
     }
   });
 }
-setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}}}catch(_){}},300);
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';}}catch(_){}},300);
 window.__ytState=function(){return JSON.stringify(S);};
 window.__ytQueue=function(){try{return JSON.stringify({ids:player.getPlaylist()||[],qi:player.getPlaylistIndex()});}catch(_){return '{}';}};
 window.__ytCtl=function(cmd,arg){try{if(!player)return;

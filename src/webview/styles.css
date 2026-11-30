@@ -531,6 +531,11 @@ body {
 .ytwatch__sub { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 .ytwatch__ch { font-size: 12.5px; color: var(--fg); }
 .ytwatch__note { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.ytbar__qual {
+  font-size: 10.5px; font-weight: 600; color: var(--btn-fg);
+  background: var(--btn-bg); border-radius: 4px; padding: 1px 6px;
+  letter-spacing: 0.3px; white-space: nowrap; align-self: center;
+}
 .ytwatch__ext { color: var(--accent); cursor: pointer; white-space: nowrap; }
 .ytwatch__ext:hover { text-decoration: underline; }
 .ytup { display: flex; flex-direction: column; gap: var(--s2); }

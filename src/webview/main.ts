@@ -845,6 +845,7 @@ function ytControlBar(): string {
           <button class="ytpbtn" id="ytnext" title="${t('yt.next')}">&#x23ED;</button>
         </div>
         <div class="ytbar__grp">
+          <span class="ytbar__qual" id="ytqual" hidden></span>
           <button class="ytpbtn" id="ytmute" title="${t('player.mute')}">&#x1F509;</button>
           <input type="range" class="ytbar__vol" id="ytvol" min="0" max="100" value="100" />
         </div>
@@ -929,7 +930,21 @@ function highlightCurrent(): void {
   app.querySelectorAll('.ytup .ytrow').forEach((el) =>
     el.classList.toggle('is-playing', (el as HTMLElement).dataset.ytid === ytPlayingId));
 }
-function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string }): void {
+function ytQualityLabel(q?: string): string {
+  switch (q) {
+    case 'highres': return '4K';
+    case 'hd2160': return '2160p';
+    case 'hd1440': return '1440p';
+    case 'hd1080': return '1080p';
+    case 'hd720': return '720p';
+    case 'large': return '480p';
+    case 'medium': return '360p';
+    case 'small': return '240p';
+    case 'tiny': return '144p';
+    default: return ''; // auto/unknown/empty → no badge
+  }
+}
+function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }): void {
   if (!ytActive) return;
   ytLastPaused = s.paused;
   // Control-bar DOM only exists on the full watch screen.
@@ -945,6 +960,8 @@ function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number;
     const vol = app.querySelector('#ytvol') as HTMLInputElement | null;
     if (vol && document.activeElement !== vol) vol.value = String(s.muted ? 0 : Math.round(s.vol));
     const mute = app.querySelector('#ytmute'); if (mute) mute.innerHTML = (s.muted || s.vol === 0) ? '&#x1F507;' : '&#x1F509;';
+    const qual = app.querySelector('#ytqual') as HTMLElement | null;
+    if (qual) { const ql = ytQualityLabel(s.q); qual.textContent = ql; qual.hidden = !ql; }
   }
   // Mix auto-advanced to a new video → update title, history, highlight, mini.
   if (s.vid && s.vid !== ytPlayingId) {
