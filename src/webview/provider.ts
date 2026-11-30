@@ -45,8 +45,13 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
   private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
   private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
+  // Stall/pause diagnostics for the YouTube mirror (logged to the "MinFlix YouTube" channel).
+  private ytDiagT = -1; private ytDiagTAt = 0; private ytStallLogged = false; private ytDiagPaused = true;
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
+  private ytQueueIds: string[] = []; // the live YT queue (video ids) — handed off so another window reproduces it exactly
+  private ytQueueIndex = 0;          // now-playing index within that queue
+  private ytCurrentId = '';          // the YT video actually playing (Mix may auto-advance)
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
@@ -66,8 +71,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: 'handoff', state: 'handedOff', kind: was.kind, id: was.id, title: was.title, position: 0 });
     };
     // Another window's playback started/stopped/switched → update the banner here.
+    // Carry its queue (q/qi) so "take over" reproduces the exact same "Up next".
     this.lock.onOtherChanged = (o) =>
-      this.post({ type: 'handoff', state: o ? 'otherPlaying' : 'none', kind: o?.kind ?? 'film', id: o?.id ?? '', title: o?.title ?? '', position: o?.position ?? 0 });
+      this.post({ type: 'handoff', state: o ? 'otherPlaying' : 'none', kind: o?.kind ?? 'film', id: o?.id ?? '', title: o?.title ?? '', position: o?.position ?? 0, ...resumeQueue(o) });
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -112,8 +118,10 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
       mirror.onPlayerState = (s) => {
         if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
-        // Mix auto-advanced inside the mirror → refresh the lock title so other windows update.
-        if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
+        this.diagnosePlayback(s); // log stalls / unexpected pauses (the ~40s-stuck investigation)
+        // Mix auto-advanced inside the mirror → refresh the lock title so other windows
+        // update. Carry the live queue so a hand-off reproduces the exact "Up next".
+        if (s.vid) { this.ytCurrentId = s.vid; this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: this.ytResume() }); }
         // The embed refused to play (age-restricted, embedding off, removed): show why
         // instead of YouTube's blank "unavailable" frame. Surface each code only once.
         const err = typeof s.err === 'number' ? s.err : 0;
@@ -140,14 +148,46 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '', q: s.q ?? '',
         });
       };
-      mirror.onQueue = (items, current) => this.post({
-        type: 'ytQueue',
-        items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
-        current,
-      });
+      mirror.onQueue = (items, current) => {
+        this.ytQueueIds = items.map((q) => q.id);
+        this.ytQueueIndex = current;
+        if (!this.ytCurrentId) this.ytCurrentId = items[current]?.id ?? items[0]?.id ?? '';
+        this.lock.updateResume(this.ytResume()); // keep the hand-off queue fresh for other windows
+        this.post({
+          type: 'ytQueue',
+          items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
+          current,
+        });
+      };
       this.ytMirror = mirror;
     }
     return this.ytMirror;
+  }
+
+  /** The YouTube resume payload stored in the lock: enough for another window to
+   *  continue THIS video AND rebuild the identical "Up next" queue on take-over. */
+  private ytResume(): { id: string; q: string[]; qi: number } {
+    return { id: this.ytCurrentId, q: this.ytQueueIds, qi: this.ytQueueIndex };
+  }
+
+  /** Log playback stalls and unexpected pauses so the ~40s-stuck bug is diagnosable
+   *  from the "MinFlix YouTube" channel (st = raw IFrame state, ad = an ad is showing). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private diagnosePlayback(s: any): void {
+    const now = Date.now();
+    const t = typeof s.t === 'number' ? s.t : 0;
+    const paused = !!s.paused;
+    if (paused !== this.ytDiagPaused) {
+      this.ytDiagPaused = paused;
+      this.ytChannel.appendLine(`[mirror] ${paused ? 'PAUSED' : 'PLAYING'} t=${t.toFixed(1)} st=${s.st} ad=${!!s.ad} err=${s.err ?? 0} vid=${s.vid ?? ''}`);
+    }
+    if (!paused && t > 0) {
+      if (Math.abs(t - this.ytDiagT) > 0.3) { this.ytDiagT = t; this.ytDiagTAt = now; this.ytStallLogged = false; }
+      else if (now - this.ytDiagTAt > 3500 && !this.ytStallLogged) {
+        this.ytStallLogged = true;
+        this.ytChannel.appendLine(`[mirror] STALL (playing but frozen) t=${t.toFixed(1)} d=${s.d ?? 0} st=${s.st} ad=${!!s.ad} err=${s.err ?? 0} vid=${s.vid ?? ''}`);
+      }
+    } else { this.ytDiagT = t; this.ytDiagTAt = now; this.ytStallLogged = false; }
   }
 
   // ---- commands ----
@@ -273,7 +313,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
             }
           } else {
             const o = this.lock.activeOther();
-            if (o) post({ type: 'handoff', state: 'otherPlaying', kind: o.kind, id: o.id, title: o.title, position: o.position });
+            if (o) post({ type: 'handoff', state: 'otherPlaying', kind: o.kind, id: o.id, title: o.title, position: o.position, ...resumeQueue(o) });
           }
           break;
         }
@@ -451,14 +491,21 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
             fail('youtube', e);
           }
           break;
-        case 'ytPlay':
+        case 'ytPlay': {
           this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
-          this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
-          void this.ensureMirror().play(m.id, m.start);
+          // A take-over carries the origin window's exact queue; a fresh play doesn't.
+          const q = Array.isArray(m.q) ? m.q.filter((x) => /^[A-Za-z0-9_-]{11}$/.test(x)) : [];
+          const qi = typeof m.qi === 'number' ? m.qi : 0;
+          this.ytCurrentId = m.id;
+          this.ytQueueIds = q;
+          this.ytQueueIndex = Math.max(0, Math.min(qi, Math.max(0, q.length - 1)));
+          this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: this.ytResume() }, () => this.playPos);
+          void this.ensureMirror().play(m.id, m.start, q.length > 1 ? { ids: q, qi: this.ytQueueIndex } : undefined);
           break;
+        }
         case 'ytInput':
           void this.ytMirror?.input(m.input);
           break;
@@ -654,6 +701,17 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
 </body>
 </html>`;
   }
+}
+
+/** Pull the YouTube queue (ids + index) out of a lock's resume payload, for a
+ *  hand-off banner. Only for YouTube locks that actually carry a multi-item queue. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function resumeQueue(o: { kind?: string; resume?: any } | null): { q?: string[]; qi?: number } {
+  if (!o || o.kind !== 'youtube') return {};
+  const r = o.resume;
+  const q = Array.isArray(r?.q) ? r.q.filter((x: unknown) => typeof x === 'string' && /^[A-Za-z0-9_-]{11}$/.test(x)) : [];
+  if (q.length < 2) return {};
+  return { q, qi: typeof r?.qi === 'number' ? r.qi : 0 };
 }
 
 function nonceStr(): string {

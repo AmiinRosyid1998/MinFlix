@@ -103,9 +103,11 @@ let ytQueueCurrent = -1;           // index of the now-playing item
 let ytMiniEl: HTMLElement | null = null;
 let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
 let ytTakeoverStart = 0; // resume position (s) for the next ytPlay, when taking over
+let ytTakeoverQ: string[] = []; // the origin window's exact queue, replayed on take-over
+let ytTakeoverQi = 0;           // now-playing index within that queue
 
 // ---- cross-window handoff ----
-type HandoffMsg = { state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number };
+type HandoffMsg = { state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number; q?: string[]; qi?: number };
 let handoff: HandoffMsg | null = null;
 function handleHandoff(h: HandoffMsg): void {
   if (h.state === 'handedOff') { // our playback was taken by another window → stop local UI
@@ -145,6 +147,8 @@ function takeoverPlay(h: HandoffMsg): void {
     if (state.section !== 'youtube') { state.section = 'youtube'; search.value = ''; applySectionChrome('youtube'); }
     if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
     ytTakeoverStart = h.position;
+    ytTakeoverQ = Array.isArray(h.q) ? h.q : [];
+    ytTakeoverQi = typeof h.qi === 'number' ? h.qi : 0;
     openYtWatch({ id: h.id, title: h.title, channel: '', duration: '' });
   } else {
     if (state.section !== 'film') { state.section = 'film'; search.value = ''; applySectionChrome('film'); }
@@ -226,7 +230,8 @@ function startPlayback(v: YtVideo): void {
   ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
   ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
   const start = ytTakeoverStart; ytTakeoverStart = 0;
-  send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined });
+  const q = ytTakeoverQ; const qi = ytTakeoverQi; ytTakeoverQ = []; ytTakeoverQi = 0;
+  send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined, q: q.length > 1 ? q : undefined, qi: q.length > 1 ? qi : undefined });
 }
 function stopYt(): void {
   ytStream?.destroy(); ytStream = null;

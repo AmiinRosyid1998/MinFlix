@@ -127,7 +127,7 @@ export class YtMirror {
     }, this.sessionId).catch(() => {});
   }
 
-  async play(id: string, start = 0): Promise<void> {
+  async play(id: string, start = 0, queue?: { ids: string[]; qi: number }): Promise<void> {
     this.onState?.('starting');
     try {
       await this.ensure();
@@ -146,7 +146,14 @@ export class YtMirror {
       // A top-level embed URL shows "Error 153" (no embedder origin); framed from
       // a valid http://localhost origin it plays normally.
       const base = await this.ensureEmbedServer();
-      const url = `${base}/?v=${encodeURIComponent(id)}${start > 0 ? `&t=${Math.floor(start)}` : ''}`;
+      // A hand-off carries the ORIGIN window's exact queue (ids + index): load that
+      // precise list via loadPlaylist so "Up next" is identical, not a freshly
+      // regenerated (and different) RD Mix. A fresh play has no queue → RD Mix.
+      const ids = queue?.ids?.filter((x) => /^[A-Za-z0-9_-]{11}$/.test(x)).slice(0, 40) ?? [];
+      const qPart = ids.length > 1
+        ? `&q=${ids.join(',')}&qi=${Math.max(0, Math.min(queue!.qi | 0, ids.length - 1))}`
+        : '';
+      const url = `${base}/?v=${encodeURIComponent(id)}${start > 0 ? `&t=${Math.floor(start)}` : ''}${qPart}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
@@ -277,15 +284,16 @@ export class YtMirror {
     this.active = false;
     this.currentId = undefined;
     this.fellBack = false;
-    await this.clearWatchScript();
     this.stopStatePolling();
     this.stopQueuePolling();
-    if (this.sessionId && this.screencasting) {
-      await this.cmd('Page.stopScreencast', {}, this.sessionId).catch(() => {});
-      this.screencasting = false;
-    }
-    // Navigate away so audio stops when the user leaves the video.
-    if (this.sessionId) await this.cmd('Page.navigate', { url: 'about:blank' }, this.sessionId).catch(() => {});
+    this.screencasting = false;
+    // Full teardown — kill the hidden Chrome instead of parking and reusing it. Reusing
+    // a stopped session on the next play (a hand-off back to this window) left the
+    // screencast blank; a FRESH launch each time is reliable (and it stops the audio).
+    try { this.ws?.close(); } catch { /* ignore */ }
+    this.ws = undefined;
+    this.sessionId = undefined;
+    this.killProc();
   }
 
   /** Webview hidden (window minimized / view collapsed): stop streaming frames and
@@ -380,8 +388,15 @@ export class YtMirror {
         const raw = q.get('v') ?? '';
         const id = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '';
         const t = Math.max(0, Math.floor(Number(q.get('t')) || 0));
-        res.writeHead(id ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(id ? embedPage(id, t) : 'bad id');
+        // Optional exact hand-off queue: comma-joined 11-char ids + the now-playing index.
+        const ids = (q.get('q') ?? '').split(',').filter((x) => /^[A-Za-z0-9_-]{11}$/.test(x)).slice(0, 40);
+        const qi = Math.max(0, Math.min(Math.floor(Number(q.get('qi')) || 0), Math.max(0, ids.length - 1)));
+        const queue = ids.length > 1 ? { ids, qi } : undefined;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        // No id = the blank landing page stop() parks on, kept on the SAME localhost
+        // origin as the videos so a restart is a same-origin navigation (no renderer
+        // swap → the screencast survives and the restarted mirror isn't blank).
+        res.end(id ? embedPage(id, t, queue) : '<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000"></body>');
       });
       server.on('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -582,6 +597,11 @@ for($i=0; $i -lt 20; $i++){
 // __ytCtl/__ytState/__ytQueue hooks the embed uses — driving the page's own
 // movie_player (identical API). Reports status != OK (e.g. age gate) as err 150.
 const WATCH_BOOTSTRAP = `(function(){
+  // Offscreen window reads as hidden → YouTube pauses. Force always-visible/focused.
+  try{Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});
+  Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});
+  document.hasFocus=function(){return true;};
+  document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(_){}
   var CSS="html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}"
     +"ytd-masthead,#masthead-container,tp-yt-app-header{display:none!important}"
     +"#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important}"
@@ -590,16 +610,20 @@ const WATCH_BOOTSTRAP = `(function(){
   var moved=false;
   function relocate(){var p=document.getElementById('movie_player');if(p&&!moved&&document.body){document.body.appendChild(p);moved=true;try{window.dispatchEvent(new Event('resize'));}catch(_){}}}
   function mp(){return document.getElementById('movie_player');}
-  var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false};
+  var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false,ad:false,st:null};
   setInterval(function(){
     style();relocate();
+    // Auto-skip ads so a non-music video doesn't stall on an unskipped pre/mid-roll.
+    try{var sk=document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');if(sk)sk.click();
+    S.ad=!!document.querySelector('.ad-showing,.ytp-ad-player-overlay,.ytp-ad-module');}catch(_){}
     try{var p=mp();if(p&&p.getCurrentTime){
       S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
       if(p.getVolume)S.vol=p.getVolume();if(p.isMuted)S.muted=p.isMuted();
       var d=p.getVideoData&&p.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}
       S.q=p.getPlaybackQuality?p.getPlaybackQuality():'';S.ready=true;
-      S.paused=p.getPlayerState?(p.getPlayerState()!==1&&p.getPlayerState()!==3):S.paused;
-      if(p.getPlayerState&&p.getPlayerState()===-1&&p.playVideo){try{p.playVideo();}catch(_){}}
+      S.st=p.getPlayerState?p.getPlayerState():null;
+      S.paused=(S.st!==1&&S.st!==3);
+      if(S.st===-1&&p.playVideo){try{p.playVideo();}catch(_){}}
     }}catch(_){}
     try{var ps=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.playabilityStatus;if(ps&&ps.status&&ps.status!=='OK')S.err=150;}catch(_){}
   },300);
@@ -618,30 +642,74 @@ const WATCH_BOOTSTRAP = `(function(){
   }catch(_){}};
 })();`;
 
-function embedPage(id: string, start = 0): string {
+function embedPage(id: string, start = 0, queue?: { ids: string[]; qi: number }): string {
   // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host
   // can drive it and read state over CDP: window.__ytCtl(cmd,arg) + __ytState().
+  // When `queue` is given (a cross-window hand-off), play that EXACT id list via
+  // loadPlaylist so "Up next" matches the origin window instead of a fresh RD Mix.
+  const hasQueue = !!queue && queue.ids.length > 1;
   return `<!doctype html><html><head><meta charset="utf-8" />
 <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#player{position:fixed;inset:0;width:100%;height:100%}</style>
 </head><body>
 <div id="player"></div>
 <script>
+// The hidden Chrome window is offscreen, so the page can read as "hidden" and YouTube
+// then throttles/pauses playback. Force it to always look visible + focused.
+try{Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});
+Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});
+Object.defineProperty(document,'webkitVisibilityState',{get:function(){return 'visible';},configurable:true});
+Object.defineProperty(document,'webkitHidden',{get:function(){return false;},configurable:true});
+document.hasFocus=function(){return true;};
+document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);
+}catch(_){}
 var ID=${JSON.stringify(id)};
+var QIDS=${hasQueue ? JSON.stringify(queue!.ids) : 'null'};
+var QI=${hasQueue ? queue!.qi | 0 : 0};
+var START=${start > 0 ? Math.floor(start) : 0};
 var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,ready:false};
 function onYouTubeIframeAPIReady(){
-  player=new YT.Player('player',{
-    videoId:ID,
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID${start > 0 ? `,start:${start}` : ''}},
-    events:{
-      onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
-      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);if(e.data===1)S.err=0;},
+  var SEEKED=false;
+  // Seek explicitly once the CURRENT item (ID) actually starts — guard on the video id
+  // so we don't seek inside the brief playlist[0] shown before playVideoAt(QI) lands.
+  function maybeSeek(){if(SEEKED||START<=0||!player)return;
+    var d=player.getVideoData&&player.getVideoData();if(!d||d.video_id!==ID)return;
+    SEEKED=true;try{player.seekTo(START,true);}catch(_){}}
+  var vars={autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1};
+  if(START>0)vars.start=START;
+  var cfg={playerVars:vars,events:{
+      // Jump to the current item; the already-played ids stay ABOVE it in the list.
+      onReady:function(e){S.ready=true;try{if(QIDS&&QI>0)e.target.playVideoAt(QI);else e.target.playVideo();}catch(_){}},
+      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);
+        if(e.data===1){S.err=0;maybeSeek();}
+        else if(e.data===0){try{ // ENDED: a finite hand-off list ran out → keep going with
+          // an RD Mix seeded from the last video, so Up Next never dead-ends.
+          var pl=player.getPlaylist()||[];var idx=player.getPlaylistIndex();
+          if(idx>=pl.length-1){var last=(player.getVideoData&&player.getVideoData().video_id)||ID;
+            player.loadPlaylist({list:'RD'+last,listType:'playlist',index:1});}
+        }catch(_){}}
+      },
       onError:function(e){S.err=e.data||0;}
-    }
-  });
+  }};
+  if(QIDS){
+    // Hand-off: load the FULL list (history + current + upcoming) so Up Next keeps the
+    // already-played songs above the current one; onReady's playVideoAt(QI) starts us
+    // at the right item. Then it auto-advances through the rest.
+    vars.playlist=QIDS.join(',');
+  }else{
+    cfg.videoId=ID; vars.list='RD'+ID; // fresh play → the video + its own RD Mix
+  }
+  player=new YT.Player('player',cfg);
 }
-setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';}}catch(_){}},300);
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';S.st=player.getPlayerState?player.getPlayerState():null;}}catch(_){}},300);
 window.__ytState=function(){return JSON.stringify(S);};
-window.__ytQueue=function(){try{return JSON.stringify({ids:player.getPlaylist()||[],qi:player.getPlaylistIndex()});}catch(_){return '{}';}};
+window.__ytQueue=function(){try{
+  var list=player.getPlaylist()||[];var qi=player.getPlaylistIndex();
+  var d=player.getVideoData&&player.getVideoData();var vid=(d&&d.video_id)||'';
+  // With videoId+playlist the current item may not be inside getPlaylist() yet (qi=-1);
+  // always present [current, ...rest] so the "Up next" and hand-off include now-playing.
+  if(vid&&list.indexOf(vid)<0){list=[vid].concat(list);qi=0;}else if(qi<0)qi=0;
+  return JSON.stringify({ids:list,qi:qi});
+}catch(_){return '{}';}};
 window.__ytCtl=function(cmd,arg){try{if(!player)return;
   if(cmd==='play')player.playVideo();
   else if(cmd==='pause')player.pauseVideo();
