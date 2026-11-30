@@ -2,7 +2,7 @@
   "name": "minflix",
   "displayName": "MinFlix",
   "description": "Watch movies, series, YouTube, and local video files — with subtitles — in a dockable VS Code panel. Compatible with Stremio addons.",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "publisher": "amiinrosyid",
   "license": "MIT",
   "icon": "media/logo.png",
