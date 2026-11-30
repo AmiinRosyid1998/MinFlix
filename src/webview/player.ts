@@ -379,6 +379,9 @@ export class Player {
     const dur = this.knownDuration();
     if (!this.pb || dur <= 0) return;
     const pos = this.movieTime();
+    // Never persist a near-start position: opening a title then leaving (browsing,
+    // buffering, mis-click) must not create a ghost entry or overwrite real progress.
+    if (pos < 5) return;
     if (!force && pos - this.lastSaved < 5) return;
     this.lastSaved = pos;
     this.host.send({
