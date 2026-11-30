@@ -99,6 +99,11 @@ export class YtMirror {
       await this.cmd('Emulation.setDeviceMetricsOverride', {
         width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
+      // Make the offscreen page believe it is focused + visible. YouTube ads require
+      // a "viewable/focused" player; without this our never-focused offscreen window
+      // fails the ad (→ "an error occurred" at the ad). This is the key bit other VS
+      // Code YouTube players set that makes ad-heavy videos play.
+      await this.cmd('Emulation.setFocusEmulationEnabled', { enabled: true }, this.sessionId).catch(() => {});
       // Start the screencast while still on the stable about:blank page. The first
       // navigation swaps renderer processes and briefly detaches the session —
       // starting the cast first makes it survive that swap.
@@ -521,6 +526,15 @@ for($i=0; $i -lt 20; $i++){
 // __ytCtl/__ytState/__ytQueue hooks the embed uses — driving the page's own
 // movie_player (identical API). Reports status != OK (e.g. age gate) as err 150.
 const WATCH_BOOTSTRAP = `(function(){
+  // Convince YouTube the (offscreen, never-focused) page is focused + visible, so
+  // its ads and player don't bail. Runs at document-start, before YT's own scripts.
+  try{
+    Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});
+    Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});
+    Object.defineProperty(document,'webkitHidden',{configurable:true,get:function(){return false;}});
+    document.hasFocus=function(){return true;};
+    window.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);
+  }catch(_){}
   var CSS="html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}"
     +"ytd-masthead,#masthead-container,tp-yt-app-header{display:none!important}"
     +"#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important}"
