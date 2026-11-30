@@ -136,10 +136,10 @@ export type HostMessage =
   | { type: 'ytFrame'; data: string; w: number; h: number; seq: number }
   | { type: 'ytMirror'; state: 'starting' | 'live' | 'nobrowser' | 'error' | 'blocked'; message?: string }
   | { type: 'ytAccount'; name: string | null }
-  | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string; st?: number }
+  | { type: 'ytPlayerState'; t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }
   | { type: 'ytQueue'; items: YtVideo[]; current: number }
   | { type: 'ytResume'; id: string; title: string; start: number }
-  | { type: 'handoff'; state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number; q?: string[]; qi?: number }
+  | { type: 'handoff'; state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number }
   | { type: 'error'; scope: string; message: string }
   | { type: 'reload' };
 
@@ -172,14 +172,14 @@ export type ClientMessage =
   | { type: 'ytSearch'; query: string }
   | { type: 'ytGetTrending' }
   | { type: 'ytGetRelated'; id: string }
-  | { type: 'ytPlay'; id: string; title?: string; start?: number; q?: string[]; qi?: number }
+  | { type: 'ytPlay'; id: string; title?: string; start?: number }
   | { type: 'ytInput'; input: Record<string, unknown> }
   | { type: 'ytControl'; cmd: string; arg?: number }
   | { type: 'ytResize'; width: number; height: number }
   | { type: 'ytVisible'; visible: boolean }
+  | { type: 'ytStop' }
   | { type: 'ytSignIn' }
   | { type: 'getYtAccount' }
-  | { type: 'ytStop' }
   | { type: 'openUrl'; url: string }
   | { type: 'ytAddHistory'; video: YtVideo }
   | { type: 'ytGetHistory' }

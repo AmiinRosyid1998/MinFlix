@@ -32,13 +32,12 @@ export class YtMirror {
   private screencasting = false;
   private active = false; // a video is playing (used to scope pause/resume on hide)
   private currentId?: string;     // the video id currently requested
-  private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (persists per Chrome)
-  private fellBack = false;       // this id already switched from the embed to the watch page
-  // Persistent Chrome profile: cookies + consent accumulate across sessions so
-  // YouTube treats the hidden Chrome as a returning visitor (far fewer "an error
-  // occurred" blocks) instead of a brand-new anonymous client every launch.
+  private fellBack = false;       // this id already switched to the full-watch-page fallback
+  private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (to remove later)
+  // Persistent Chrome profile so a YouTube sign-in sticks across sessions (its cookies
+  // are what let the watch-page fallback play embed-disabled videos).
   private static readonly PERSIST_PROFILE = 'yt-profile';
-  private usingThrowaway = false; // the live profile is a one-off (persistent one was locked)
+  private usingThrowaway = false;
   // 16:9 render surface. RW/RH is the CEILING (fullscreen quality unchanged); the
   // live viewport (vw/vh) shrinks to match the panel so a small side panel streams
   // far fewer pixels. The Chrome viewport is forced to vw/vh via Emulation, so
@@ -74,6 +73,42 @@ export class YtMirror {
     this.lastQueueKey = '';
   }
 
+  /** The signed-in Google account's name/email, read from the profile (no network). */
+  accountName(): string | undefined {
+    try {
+      const pref = path.join(this.storageDir, YtMirror.PERSIST_PROFILE, 'Default', 'Preferences');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const j = JSON.parse(fs.readFileSync(pref, 'utf8')) as any;
+      const acc = Array.isArray(j?.account_info) ? j.account_info[0] : undefined;
+      const name = acc?.full_name || acc?.email;
+      return typeof name === 'string' && name ? name : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Open a NORMAL visible Chrome window on the persistent profile so the user can
+   *  sign in to YouTube (makes the profile trusted → the watch-page fallback plays
+   *  embed-disabled videos). The user types their own password; we only open the
+   *  Google sign-in page and never touch credentials. */
+  async signInWindow(): Promise<void> {
+    const browser = findBrowser();
+    if (!browser) { this.onState?.('nobrowser'); throw new Error('Chrome/Edge not found'); }
+    try { this.ws?.close(); } catch { /* ignore */ }
+    this.ws = undefined; this.sessionId = undefined; this.screencasting = false; this.active = false;
+    this.killProc();
+    await new Promise((r) => setTimeout(r, 400)); // let the profile lock release
+    const profile = path.join(this.storageDir, YtMirror.PERSIST_PROFILE);
+    const url = 'https://accounts.google.com/ServiceLogin?continue=' + encodeURIComponent('https://www.youtube.com/');
+    this.log('opening sign-in window');
+    const p = spawn(browser, [
+      `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+      // Force an on-screen, centred window (the profile restores the player's
+      // offscreen -32000 position otherwise).
+      '--window-position=260,140', '--window-size=1080,780',
+      '--new-window', url,
+    ], { detached: true, stdio: 'ignore' });
+    p.unref();
+  }
+
   /** Match the Chrome viewport (and thus the streamed frame size) to the panel's
    *  display size. Smaller panel → fewer pixels per JPEG → smoother. Capped at the
    *  RW/RH ceiling; the screencast maxWidth stays at the ceiling, so frames follow
@@ -92,36 +127,26 @@ export class YtMirror {
     }, this.sessionId).catch(() => {});
   }
 
-  async play(id: string, start = 0, queue?: string[], qi = 0): Promise<void> {
+  async play(id: string, start = 0): Promise<void> {
     this.onState?.('starting');
     try {
       await this.ensure();
       this.currentId = id;
       this.fellBack = false;
+      await this.clearWatchScript(); // a new play starts from the embed again, not a stale fallback
       await this.cmd('Emulation.setDeviceMetricsOverride', {
         width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
-      // Make the offscreen page believe it is focused + visible. YouTube ads require
-      // a "viewable/focused" player; without this our never-focused offscreen window
-      // fails the ad (→ "an error occurred" at the ad). This is the key bit other VS
-      // Code YouTube players set that makes ad-heavy videos play.
-      await this.cmd('Emulation.setFocusEmulationEnabled', { enabled: true }, this.sessionId).catch(() => {});
       // Start the screencast while still on the stable about:blank page. The first
-      // navigation swaps renderer processes and briefly detaches the session —
-      // starting the cast first makes it survive that swap.
+      // navigation (about:blank → http://localhost) swaps renderer processes and
+      // briefly detaches the session — starting the cast first makes it survive
+      // that swap (otherwise startScreencast throws "Not attached to an active page").
       if (!this.screencasting) await this.startScreencast();
-      // Play via the IFrame EMBED (a localhost page that frames youtube.com/embed).
-      // The embed is a trusted YouTube surface that still serves real streams here;
-      // the full watch page gets anti-bot "tombstone" URLs (fake far-future expiry,
-      // non-resolving CDN host) in this automated, cookieless context.
+      // The real Chrome loads a localhost wrapper page that iframes the embed.
+      // A top-level embed URL shows "Error 153" (no embedder origin); framed from
+      // a valid http://localhost origin it plays normally.
       const base = await this.ensureEmbedServer();
-      // On a hand-off, load the EXACT queue (ids from the current index onward) as a
-      // fixed playlist so the taking-over window shows the same Up next; a fresh play
-      // passes no queue and the embed uses the RD Mix radio.
-      // videoId plays the current item; the playlist carries the items AFTER it.
-      const tail = Array.isArray(queue) && queue.length ? queue.slice(Math.max(0, qi) + 1).filter((v) => /^[A-Za-z0-9_-]{11}$/.test(v)) : [];
-      const plParam = tail.length >= 1 ? `&pl=${encodeURIComponent(tail.join(','))}` : '';
-      const url = `${base}/?v=${encodeURIComponent(id)}${start > 1 ? `&t=${Math.floor(start)}` : ''}${plParam}`;
+      const url = `${base}/?v=${encodeURIComponent(id)}${start > 0 ? `&t=${Math.floor(start)}` : ''}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
@@ -134,69 +159,36 @@ export class YtMirror {
     }
   }
 
-  /** The signed-in Google account's name/email, read from the profile (no network). */
-  accountName(): string | undefined {
-    try {
-      const pref = path.join(this.storageDir, YtMirror.PERSIST_PROFILE, 'Default', 'Preferences');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const j = JSON.parse(fs.readFileSync(pref, 'utf8')) as any;
-      const acc = Array.isArray(j?.account_info) ? j.account_info[0] : undefined;
-      const name = acc?.full_name || acc?.email;
-      return typeof name === 'string' && name ? name : undefined;
-    } catch { return undefined; }
-  }
-
-  /** The embed refused this video (embedding disabled) — can we still try the watch page? */
+  /** True while the current video could still be retried on the full watch page. */
   canFallback(): boolean {
     return !!this.sessionId && !!this.currentId && !this.fellBack;
   }
 
-  /** Reload the current id as the full youtube.com/watch page. Only useful for an
-   *  embed-disabled video, and only actually plays if the profile is signed in
-   *  (otherwise YouTube serves anti-bot tombstone URLs). */
-  async playWatchPageFallback(start = 0): Promise<void> {
+  /**
+   * The embed refused the video (owner disabled embedding). Reload it as the full
+   * youtube.com watch page in the same hidden Chrome — a real origin plays it. An
+   * injected bootstrap exposes the same __ytCtl/__ytState/__ytQueue (against the
+   * page's movie_player) and blows the player up to fill the frame. A genuinely
+   * age-restricted video reports status != OK here, surfacing the real reason.
+   */
+  async playWatchPageFallback(): Promise<void> {
     if (!this.sessionId || !this.currentId || this.fellBack) return;
     this.fellBack = true;
     const id = this.currentId;
-    this.log(`embed disabled → watch page fallback for ${id}`);
-    if (!this.watchScriptId) {
-      const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
-      this.watchScriptId = r?.result?.identifier as string | undefined;
-    }
-    const t = start > 1 ? `&t=${Math.floor(start)}` : '';
-    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
+    this.log(`embed blocked → full watch page fallback for ${id}`);
+    const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
+    this.watchScriptId = r?.result?.identifier as string | undefined;
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}`;
     await this.cmd('Page.navigate', { url }, this.sessionId).catch(() => {});
     this.lastQueueKey = '';
   }
 
-  /** Open a NORMAL visible Chrome window on the persistent profile so the user can
-   *  sign in to YouTube. Signing in makes the profile trusted, which is what lets
-   *  the watch page play embed-disabled videos. The user types their own password;
-   *  we only open the Google sign-in page and never touch credentials. */
-  async signInWindow(): Promise<void> {
-    const browser = findBrowser();
-    if (!browser) { this.onState?.('nobrowser'); throw new Error('Chrome/Edge not found'); }
-    // Release the persistent profile: stop our hidden Chrome so the login window owns it.
-    try { this.ws?.close(); } catch { /* ignore */ }
-    this.ws = undefined; this.sessionId = undefined; this.screencasting = false; this.active = false;
-    this.killProc();
-    await new Promise((r) => setTimeout(r, 400)); // let the lock release
-    const profile = path.join(this.storageDir, YtMirror.PERSIST_PROFILE);
-    const url = 'https://accounts.google.com/ServiceLogin?continue=' + encodeURIComponent('https://www.youtube.com/');
-    this.log('opening sign-in window');
-    try {
-      const p = spawn(browser, [
-        `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-        // Force an on-screen, centred window — the profile otherwise restores the
-        // hidden player's offscreen (-32000) position.
-        '--window-position=260,140', '--window-size=1080,780',
-        '--new-window', url,
-      ], { detached: true, stdio: 'ignore' });
-      p.unref();
-    } catch (e) {
-      this.log('sign-in launch failed: ' + (e instanceof Error ? e.message : String(e)));
-      throw e;
+  /** Stop injecting the watch-page bootstrap (before going back to the embed flow). */
+  private async clearWatchScript(): Promise<void> {
+    if (this.sessionId && this.watchScriptId) {
+      await this.cmd('Page.removeScriptToEvaluateOnNewDocument', { identifier: this.watchScriptId }, this.sessionId).catch(() => {});
     }
+    this.watchScriptId = undefined;
   }
 
   async input(evt: Record<string, unknown>): Promise<void> {
@@ -284,6 +276,8 @@ export class YtMirror {
   async stop(): Promise<void> {
     this.active = false;
     this.currentId = undefined;
+    this.fellBack = false;
+    await this.clearWatchScript();
     this.stopStatePolling();
     this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
@@ -341,8 +335,7 @@ export class YtMirror {
     try { this.embedServer?.close(); } catch { /* ignore */ }
     this.embedServer = undefined;
     this.embedBase = undefined;
-    // Keep the persistent profile (its cookies are the whole point); only a one-off
-    // profile is discarded.
+    // Keep the persistent profile (its sign-in cookies); only discard a one-off.
     if (this.profile && this.usingThrowaway) { try { fs.rmSync(this.profile, { recursive: true, force: true }); } catch { /* locked */ } }
   }
 
@@ -363,10 +356,8 @@ export class YtMirror {
     }
   }
 
-  /** Sweep leftover one-off / pre-persistence profile dirs (keep the persistent one). */
+  /** Sweep stale one-off / pre-persistence profile dirs; keep the persistent one. */
   private reapOldProfiles(): void {
-    // A profile a Chrome is actively using keeps getting written to, so a recent
-    // mtime means "in use" and is left alone. The persistent profile is always kept.
     const cutoff = Date.now() - 3 * 60 * 1000;
     try {
       for (const name of fs.readdirSync(this.storageDir)) {
@@ -389,9 +380,8 @@ export class YtMirror {
         const raw = q.get('v') ?? '';
         const id = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '';
         const t = Math.max(0, Math.floor(Number(q.get('t')) || 0));
-        const pl = (q.get('pl') ?? '').split(',').filter((v) => /^[A-Za-z0-9_-]{11}$/.test(v)).slice(0, 50);
         res.writeHead(id ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(id ? embedPage(id, t, pl) : 'bad id');
+        res.end(id ? embedPage(id, t) : 'bad id');
       });
       server.on('error', reject);
       server.listen(0, '127.0.0.1', () => {
@@ -408,17 +398,14 @@ export class YtMirror {
     if (!browser) { this.onState?.('nobrowser'); throw new Error('Chrome/Edge not found'); }
     this.log('launching ' + browser);
     this.reapOldProfiles();
-    // Prefer the persistent profile (accumulated cookies/consent). If it is locked
-    // by another VS Code window's live Chrome, the launch forwards to it and our
-    // process exits early — fall back to a one-off profile just for this session.
-    // (Chrome itself reclaims a STALE lock from a crashed owner, so that case still
-    // lands on the persistent profile.)
+    // Prefer the persistent profile (keeps the sign-in). If another window's live
+    // Chrome holds it, the launch forwards and exits → fall back to a one-off profile.
     try {
       const wsUrl = await this.launch(browser, path.join(this.storageDir, YtMirror.PERSIST_PROFILE), false);
       await this.connect(wsUrl);
     } catch (e) {
       this.log('persistent profile unavailable (' + (e instanceof Error ? e.message : String(e)) + ') → one-off profile');
-      this.killProc(); // don't leak a half-started Chrome from the failed attempt
+      this.killProc();
       const wsUrl = await this.launch(browser, path.join(this.storageDir, 'yt-tmp-' + Date.now()), true);
       await this.connect(wsUrl);
     }
@@ -446,12 +433,7 @@ export class YtMirror {
         '--remote-debugging-port=0',
         `--user-data-dir=${profile}`,
         '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble',
-        // CalculateNativeWinOcclusion: our window lives offscreen, so Windows marks it
-        // occluded and Chrome throttles/stops its media after a grace period (~40s) —
-        // the consistent "an error occurred" cutoff. Disabling the occlusion check (as
-        // other VS Code YouTube players do) keeps media playing in the hidden window.
-        '--disable-session-crashed-bubble', '--disable-infobars',
-        '--disable-features=Translate,CalculateNativeWinOcclusion',
+        '--disable-session-crashed-bubble', '--disable-infobars', '--disable-features=Translate',
         '--autoplay-policy=no-user-gesture-required',
         // Keep rendering while offscreen so the screencast never freezes.
         '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -489,13 +471,10 @@ export class YtMirror {
         void (async () => {
           try {
             const t = await this.cmd('Target.createTarget', { url: 'about:blank' });
-            const a = await this.cmd('Target.attachToTarget', { targetId: t.result.targetId as string, flatten: true });
+            const targetId = t.result.targetId as string;
+            const a = await this.cmd('Target.attachToTarget', { targetId, flatten: true });
             this.sessionId = a.result.sessionId as string;
             await this.cmd('Page.enable', {}, this.sessionId);
-            // Diagnostics: surface YouTube's own error/exception logs to the output
-            // channel so a playback failure shows its real cause (not a guess).
-            await this.cmd('Log.enable', {}, this.sessionId).catch(() => {});
-            await this.cmd('Runtime.enable', {}, this.sessionId).catch(() => {});
             settled = true;
             resolve();
           } catch (e) { settled = true; reject(e instanceof Error ? e : new Error(String(e))); }
@@ -526,18 +505,6 @@ export class YtMirror {
         h: p.metadata?.deviceHeight || YtMirror.RH,
         seq: ++this.seq,
       });
-    } else if (m.method === 'Log.entryAdded') {
-      const e = m.params?.entry;
-      if (e && e.level === 'error') this.log(`[page error] ${String(e.text || '').slice(0, 300)}${e.url ? ` (${String(e.url).slice(0, 80)})` : ''}`);
-    } else if (m.method === 'Runtime.consoleAPICalled') {
-      const p = m.params;
-      if (p?.type === 'error') {
-        const text = (p.args || []).map((a: Json) => a?.value ?? a?.description ?? a?.type ?? '').join(' ').slice(0, 300);
-        this.log(`[console error] ${text}`);
-      }
-    } else if (m.method === 'Runtime.exceptionThrown') {
-      const d = m.params?.exceptionDetails;
-      this.log(`[exception] ${String(d?.exception?.description || d?.text || '').slice(0, 300)}`);
     }
   }
 
@@ -615,15 +582,6 @@ for($i=0; $i -lt 20; $i++){
 // __ytCtl/__ytState/__ytQueue hooks the embed uses — driving the page's own
 // movie_player (identical API). Reports status != OK (e.g. age gate) as err 150.
 const WATCH_BOOTSTRAP = `(function(){
-  // Convince YouTube the (offscreen, never-focused) page is focused + visible, so
-  // its ads and player don't bail. Runs at document-start, before YT's own scripts.
-  try{
-    Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});
-    Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});
-    Object.defineProperty(document,'webkitHidden',{configurable:true,get:function(){return false;}});
-    document.hasFocus=function(){return true;};
-    window.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);
-  }catch(_){}
   var CSS="html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}"
     +"ytd-masthead,#masthead-container,tp-yt-app-header{display:none!important}"
     +"#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important}"
@@ -635,12 +593,6 @@ const WATCH_BOOTSTRAP = `(function(){
   var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false};
   setInterval(function(){
     style();relocate();
-    // Click the "Skip" button when it appears; let un-skippable ads play normally
-    // (fast-forwarding the ad clip tends to make YouTube throw a playback error).
-    try{var ap=mp();if(ap&&ap.classList&&ap.classList.contains('ad-showing')){
-      var sb=document.querySelector('.ytp-ad-skip-button-modern,.ytp-ad-skip-button,.ytp-skip-ad-button');
-      if(sb)sb.click();
-    }}catch(_){}
     try{var p=mp();if(p&&p.getCurrentTime){
       S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
       if(p.getVolume)S.vol=p.getVolume();if(p.isMuted)S.muted=p.isMuted();
@@ -666,31 +618,28 @@ const WATCH_BOOTSTRAP = `(function(){
   }catch(_){}};
 })();`;
 
-function embedPage(id: string, start = 0, pl: string[] = []): string {
+function embedPage(id: string, start = 0): string {
   // Uses the YouTube IFrame Player API (controls:0, we draw our own) so the host
   // can drive it and read state over CDP: window.__ytCtl(cmd,arg) + __ytState().
-  // With a fixed playlist (pl, e.g. a handed-over queue) load that exact list; else
-  // seed an RD Mix radio from the video.
-  const listVar = pl.length >= 1 ? `playlist:${JSON.stringify(pl.join(','))}` : `list:'RD'+ID,index:0`;
   return `<!doctype html><html><head><meta charset="utf-8" />
 <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#player{position:fixed;inset:0;width:100%;height:100%}</style>
 </head><body>
 <div id="player"></div>
 <script>
 var ID=${JSON.stringify(id)};
-var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,st:-1,ready:false};
+var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,ready:false};
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{
     videoId:ID,
-    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,${listVar}${start > 0 ? `,start:${start}` : ''}},
+    playerVars:{autoplay:1,controls:0,rel:0,modestbranding:1,playsinline:1,fs:1,list:'RD'+ID${start > 0 ? `,start:${start}` : ''}},
     events:{
       onReady:function(e){S.ready=true;try{e.target.playVideo();}catch(_){}},
-      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);S.st=e.data;if(e.data===1)S.err=0;},
+      onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);if(e.data===1)S.err=0;},
       onError:function(e){S.err=e.data||0;}
     }
   });
 }
-setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';S.st=player.getPlayerState?player.getPlayerState():-1;}}catch(_){}},300);
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';}}catch(_){}},300);
 window.__ytState=function(){return JSON.stringify(S);};
 window.__ytQueue=function(){try{return JSON.stringify({ids:player.getPlaylist()||[],qi:player.getPlaylistIndex()});}catch(_){return '{}';}};
 window.__ytCtl=function(cmd,arg){try{if(!player)return;

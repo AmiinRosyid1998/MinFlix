@@ -45,7 +45,6 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
   private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
   private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
-  private ytQ: string[] = []; private ytQi = 0; // current Mix queue + index (for cross-window hand-off)
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
@@ -68,11 +67,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     };
     // Another window's playback started/stopped/switched → update the banner here.
     this.lock.onOtherChanged = (o) =>
-      this.post({
-        type: 'handoff', state: o ? 'otherPlaying' : 'none', kind: o?.kind ?? 'film',
-        id: o?.id ?? '', title: o?.title ?? '', position: o?.position ?? 0,
-        q: o?.resume?.q, qi: o?.resume?.qi,
-      });
+      this.post({ type: 'handoff', state: o ? 'otherPlaying' : 'none', kind: o?.kind ?? 'film', id: o?.id ?? '', title: o?.title ?? '', position: o?.position ?? 0 });
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -121,18 +116,17 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
         // The embed refused to play (age-restricted, embedding off, removed): show why
         // instead of YouTube's blank "unavailable" frame. Surface each code only once.
-        // The watch page reports status != OK (age-restricted / region-locked /
-        // removed) as err 150 → show a clear message + "Open on YouTube".
         const err = typeof s.err === 'number' ? s.err : 0;
         if (err !== this.lastYtErr) {
           this.lastYtErr = err;
           if (err) {
             this.ytChannel.appendLine(`[mirror] player error code ${err}`);
             if ((err === 101 || err === 150) && this.ytMirror?.canFallback()) {
-              // Embedding disabled → retry on the full watch page (plays only if the
-              // profile is signed in; otherwise it reports the error again → blocked).
-              this.post({ type: 'ytMirror', state: 'starting' });
-              void this.ytMirror.playWatchPageFallback(this.playPos);
+              // Embed refused (usually just "embedding disabled") → retry on the full
+              // watch page. If that's also blocked (truly age-restricted), it reports
+              // the error again and this branch shows the message (canFallback is false).
+              this.post({ type: 'ytMirror', state: 'starting' }); // spinner over the "unavailable" frame
+              void this.ytMirror.playWatchPageFallback();
             } else {
               this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
             }
@@ -144,21 +138,13 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         this.post({
           type: 'ytPlayerState', t: s.t ?? 0, d: s.d ?? 0, paused: !!s.paused,
           vol: s.vol ?? 100, muted: !!s.muted, vid: s.vid ?? '', title: s.title ?? '', q: s.q ?? '',
-          st: typeof s.st === 'number' ? s.st : -1,
         });
       };
-      mirror.onQueue = (items, current) => {
-        // Remember the queue so another window taking over can reproduce it exactly
-        // (the RD Mix regenerates differently per load, so pass the real list).
-        this.ytQ = items.map((q) => q.id);
-        this.ytQi = current;
-        this.lock.updateResume({ id: items[current]?.id, q: this.ytQ, qi: current });
-        this.post({
-          type: 'ytQueue',
-          items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
-          current,
-        });
-      };
+      mirror.onQueue = (items, current) => this.post({
+        type: 'ytQueue',
+        items: items.map((q) => ({ id: q.id, title: q.title, channel: q.channel, duration: '' })),
+        current,
+      });
       this.ytMirror = mirror;
     }
     return this.ytMirror;
@@ -465,18 +451,14 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
             fail('youtube', e);
           }
           break;
-        case 'ytPlay': {
+        case 'ytPlay':
           this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
-          // A hand-off carries the exact queue; a fresh play starts a new RD Mix.
-          const q = Array.isArray(m.q) && m.q.length ? m.q : undefined;
-          this.ytQ = q ?? []; this.ytQi = q ? (m.qi ?? 0) : 0;
-          this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id, q: this.ytQ, qi: this.ytQi } }, () => this.playPos);
-          void this.ensureMirror().play(m.id, m.start, q, m.qi ?? 0);
+          this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);
+          void this.ensureMirror().play(m.id, m.start);
           break;
-        }
         case 'ytInput':
           void this.ytMirror?.input(m.input);
           break;

@@ -103,11 +103,9 @@ let ytQueueCurrent = -1;           // index of the now-playing item
 let ytMiniEl: HTMLElement | null = null;
 let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
 let ytTakeoverStart = 0; // resume position (s) for the next ytPlay, when taking over
-let ytTakeoverQ: string[] | undefined; // the exact queue to reproduce on take-over
-let ytTakeoverQi = 0;
 
 // ---- cross-window handoff ----
-type HandoffMsg = { state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number; q?: string[]; qi?: number };
+type HandoffMsg = { state: 'otherPlaying' | 'handedOff' | 'none'; kind: 'film' | 'youtube'; id: string; title: string; position: number };
 let handoff: HandoffMsg | null = null;
 function handleHandoff(h: HandoffMsg): void {
   if (h.state === 'handedOff') { // our playback was taken by another window → stop local UI
@@ -147,8 +145,6 @@ function takeoverPlay(h: HandoffMsg): void {
     if (state.section !== 'youtube') { state.section = 'youtube'; search.value = ''; applySectionChrome('youtube'); }
     if (state.yt.screen !== 'watch') state.yt.returnScreen = state.yt.screen;
     ytTakeoverStart = h.position;
-    ytTakeoverQ = Array.isArray(h.q) && h.q.length ? h.q : undefined;
-    ytTakeoverQi = h.qi ?? 0;
     openYtWatch({ id: h.id, title: h.title, channel: '', duration: '' });
   } else {
     if (state.section !== 'film') { state.section = 'film'; search.value = ''; applySectionChrome('film'); }
@@ -230,8 +226,7 @@ function startPlayback(v: YtVideo): void {
   ytActive = true; ytPlayingId = v.id; ytNowPlaying = v;
   ytQueueItems = []; ytQueueCurrent = -1; ytSeeking = false; ytLastPaused = true;
   const start = ytTakeoverStart; ytTakeoverStart = 0;
-  const q = ytTakeoverQ; const qi = ytTakeoverQi; ytTakeoverQ = undefined; ytTakeoverQi = 0;
-  send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined, q, qi });
+  send({ type: 'ytPlay', id: v.id, title: v.title, start: start || undefined });
 }
 function stopYt(): void {
   ytStream?.destroy(); ytStream = null;
@@ -384,7 +379,6 @@ function mountShell(): void {
     if (!btn) return;
     if (btn.id === 'ytsignin') {
       send({ type: 'ytSignIn' });
-      // the account name lands once the user finishes signing in — poll for a bit.
       let tries = 0;
       const iv = setInterval(() => { send({ type: 'getYtAccount' }); if (++tries > 30 || ytAccountName) clearInterval(iv); }, 3000);
     } else switchYtNav(btn.dataset.ytnav as 'home' | 'history');
@@ -985,7 +979,7 @@ function ytQualityLabel(q?: string): string {
     default: return ''; // auto/unknown/empty → no badge
   }
 }
-function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string; st?: number }): void {
+function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number; muted: boolean; vid: string; title: string; q?: string }): void {
   if (!ytActive) return;
   ytLastPaused = s.paused;
   // Control-bar DOM only exists on the full watch screen.
