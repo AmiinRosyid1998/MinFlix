@@ -209,7 +209,9 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
             // panel/view was moved) — the mirror/transcoder are still alive, so
             // restore the player UI in place instead of showing a reloaded home.
             if (mine.kind === 'youtube' && this.ytMirror) {
-              this.ytMirror.resync(); // re-push the real Mix queue (+ now-playing index) to the fresh webview
+              // Restart the screencast (it may have been paused while hidden) and
+              // re-push the real Mix queue (+ now-playing index) to the fresh webview.
+              void this.ytMirror.resumeMirror();
               post({ type: 'ytResume', id: mine.id, title: mine.title, start: this.playPos });
             } else if (mine.kind === 'film' && this.lastPlayback) {
               post({ type: 'playback', playback: {
@@ -411,6 +413,13 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'ytControl':
           void this.ytMirror?.control(m.cmd, m.arg);
+          break;
+        case 'ytResize':
+          void this.ytMirror?.setViewport(m.width);
+          break;
+        case 'ytVisible':
+          if (m.visible) void this.ytMirror?.resumeMirror();
+          else void this.ytMirror?.pauseMirror();
           break;
         case 'ytStop':
           void this.ytMirror?.stop();

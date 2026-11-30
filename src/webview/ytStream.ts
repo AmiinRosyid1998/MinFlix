@@ -17,6 +17,12 @@ export class YtStream {
   private moveRaf = 0;
   private lastSeq = 0;
   private interactive = true; // false when docked in the mini-player (clicks expand instead)
+  private resizeObs?: ResizeObserver;
+  private resizeTimer = 0;
+  private lastReportedW = 0;
+
+  /** Host asks the mirror to stream at the panel's size; fired (debounced) on resize. */
+  onResize?: (w: number, h: number) => void;
 
   setInteractive(on: boolean): void { this.interactive = on; }
 
@@ -31,6 +37,24 @@ export class YtStream {
     this.root.append(this.canvas);
     container.append(this.root);
     this.bind();
+    // Report the display size (in device pixels) to the host so it streams at panel
+    // resolution — a small side panel then costs a fraction of a 720p frame.
+    this.resizeObs = new ResizeObserver(() => this.reportSize());
+    this.resizeObs.observe(this.root);
+  }
+
+  private reportSize(): void {
+    if (this.resizeTimer) return;
+    this.resizeTimer = window.setTimeout(() => {
+      this.resizeTimer = 0;
+      const r = this.root.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2); // cap HiDPI blow-up
+      const w = Math.round(r.width * dpr);
+      if (Math.abs(w - this.lastReportedW) < 16) return; // ignore sub-pixel jitter
+      this.lastReportedW = w;
+      this.onResize?.(w, Math.round(r.height * dpr));
+    }, 180);
   }
 
   /** Paint a base64 JPEG frame. Coalesces to one decode at a time. */
@@ -74,6 +98,8 @@ export class YtStream {
   }
 
   destroy(): void {
+    this.resizeObs?.disconnect();
+    if (this.resizeTimer) { clearTimeout(this.resizeTimer); this.resizeTimer = 0; }
     this.root.remove();
   }
 

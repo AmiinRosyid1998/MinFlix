@@ -30,10 +30,16 @@ export class YtMirror {
   private readonly pending = new Map<number, (m: Json) => void>();
   private seq = 0;
   private screencasting = false;
-  // Fixed 16:9 render surface: the Chrome viewport is forced to this via
-  // Emulation, so frames always match the (16:9) stage and click mapping is exact.
+  private active = false; // a video is playing (used to scope pause/resume on hide)
+  // 16:9 render surface. RW/RH is the CEILING (fullscreen quality unchanged); the
+  // live viewport (vw/vh) shrinks to match the panel so a small side panel streams
+  // far fewer pixels. The Chrome viewport is forced to vw/vh via Emulation, so
+  // frames always match the stage and click mapping stays exact (viewport = frame).
   private static readonly RW = 1280;
   private static readonly RH = 720;
+  private static readonly MINW = 480; // floor: below this the video gets too soft
+  private vw = YtMirror.RW;
+  private vh = YtMirror.RH;
 
   onFrame?: (f: MirrorFrame) => void;
   onState?: (s: MirrorState, msg?: string) => void;
@@ -60,12 +66,30 @@ export class YtMirror {
     this.lastQueueKey = '';
   }
 
+  /** Match the Chrome viewport (and thus the streamed frame size) to the panel's
+   *  display size. Smaller panel → fewer pixels per JPEG → smoother. Capped at the
+   *  RW/RH ceiling; the screencast maxWidth stays at the ceiling, so frames follow
+   *  the viewport 1:1 (no upscale) and the click-coordinate space matches exactly. */
+  async setViewport(reqW: number): Promise<void> {
+    let tw = Math.max(YtMirror.MINW, Math.min(YtMirror.RW, Math.round(reqW)));
+    tw -= tw % 2;
+    let th = Math.round((tw * 9) / 16);
+    th -= th % 2;
+    if (tw === this.vw && th === this.vh) return;
+    this.vw = tw;
+    this.vh = th;
+    if (!this.sessionId) return; // stored; play() applies it on the next start
+    await this.cmd('Emulation.setDeviceMetricsOverride', {
+      width: tw, height: th, deviceScaleFactor: 1, mobile: false,
+    }, this.sessionId).catch(() => {});
+  }
+
   async play(id: string, start = 0): Promise<void> {
     this.onState?.('starting');
     try {
       await this.ensure();
       await this.cmd('Emulation.setDeviceMetricsOverride', {
-        width: YtMirror.RW, height: YtMirror.RH, deviceScaleFactor: 1, mobile: false,
+        width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
       // Start the screencast while still on the stable about:blank page. The first
       // navigation (about:blank → http://localhost) swaps renderer processes and
@@ -81,6 +105,7 @@ export class YtMirror {
       this.lastQueueKey = '';
       this.startStatePolling();
       this.startQueuePolling();
+      this.active = true;
       this.onState?.('live');
     } catch (e) {
       this.log('play error: ' + (e instanceof Error ? e.message : String(e)));
@@ -115,15 +140,16 @@ export class YtMirror {
 
   private startStatePolling(): void {
     this.stopStatePolling();
-    this.stateTimer = setInterval(() => {
-      if (!this.sessionId) return;
-      this.cmd('Runtime.evaluate', { expression: 'window.__ytState&&window.__ytState()', returnByValue: true }, this.sessionId)
-        .then((r) => {
-          const v = r?.result?.result?.value;
-          if (typeof v === 'string') { try { this.onPlayerState?.(JSON.parse(v)); } catch { /* ignore */ } }
-        })
-        .catch(() => {});
-    }, 500);
+    this.stateTimer = setInterval(() => this.pollStateOnce(), 500);
+  }
+  private pollStateOnce(): void {
+    if (!this.sessionId) return;
+    this.cmd('Runtime.evaluate', { expression: 'window.__ytState&&window.__ytState()', returnByValue: true }, this.sessionId)
+      .then((r) => {
+        const v = r?.result?.result?.value;
+        if (typeof v === 'string') { try { this.onPlayerState?.(JSON.parse(v)); } catch { /* ignore */ } }
+      })
+      .catch(() => {});
   }
   private stopStatePolling(): void {
     if (this.stateTimer) { clearInterval(this.stateTimer); this.stateTimer = undefined; }
@@ -170,6 +196,7 @@ export class YtMirror {
   }
 
   async stop(): Promise<void> {
+    this.active = false;
     this.stopStatePolling();
     this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
@@ -178,6 +205,31 @@ export class YtMirror {
     }
     // Navigate away so audio stops when the user leaves the video.
     if (this.sessionId) await this.cmd('Page.navigate', { url: 'about:blank' }, this.sessionId).catch(() => {});
+  }
+
+  /** Webview hidden (window minimized / view collapsed): stop streaming frames and
+   *  polling so no backlog of stale frames + positions builds up. The hidden Chrome
+   *  keeps playing, so audio continues — you can minimize and keep listening. */
+  async pauseMirror(): Promise<void> {
+    if (!this.active) return;
+    this.stopStatePolling();
+    this.stopQueuePolling();
+    if (this.sessionId && this.screencasting) {
+      await this.cmd('Page.stopScreencast', {}, this.sessionId).catch(() => {});
+      this.screencasting = false;
+    }
+  }
+
+  /** Webview visible again: restart the screencast and snap the UI to the real
+   *  current track + position (no replay of the stale backlog → no "racing"). */
+  async resumeMirror(): Promise<void> {
+    if (!this.active || !this.sessionId) return;
+    if (!this.screencasting) await this.startScreencast().catch(() => {});
+    this.lastQueueKey = ''; // force the current Mix track/index to be re-pushed
+    this.startStatePolling();
+    this.startQueuePolling();
+    this.pollStateOnce();   // immediate position/track push so the UI jumps to truth
+    void this.pollQueue();
   }
 
   dispose(): void {

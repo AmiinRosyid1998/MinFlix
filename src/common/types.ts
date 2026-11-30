@@ -173,6 +173,8 @@ export type ClientMessage =
   | { type: 'ytPlay'; id: string; title?: string; start?: number }
   | { type: 'ytInput'; input: Record<string, unknown> }
   | { type: 'ytControl'; cmd: string; arg?: number }
+  | { type: 'ytResize'; width: number; height: number }
+  | { type: 'ytVisible'; visible: boolean }
   | { type: 'ytStop' }
   | { type: 'openUrl'; url: string }
   | { type: 'ytAddHistory'; video: YtVideo }

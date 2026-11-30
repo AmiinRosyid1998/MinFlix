@@ -159,7 +159,10 @@ function finishYtPlacement(): void {
 }
 
 function ensureYtStream(): YtStream {
-  if (!ytStream) ytStream = new YtStream(document.createElement('div'), (evt) => send({ type: 'ytInput', input: evt }));
+  if (!ytStream) {
+    ytStream = new YtStream(document.createElement('div'), (evt) => send({ type: 'ytInput', input: evt }));
+    ytStream.onResize = (w, h) => send({ type: 'ytResize', width: w, height: h });
+  }
   return ytStream;
 }
 function ensureMini(): HTMLElement {
@@ -1299,6 +1302,12 @@ if (saved?.subSize) state.subSize = saved.subSize;
 if (saved?.lang) { state.lang = saved.lang; setLang(saved.lang); }
 mountShell();
 applySubSize();
+// Tell the host when this webview is actually on-screen. While hidden (window
+// minimized, view collapsed) the host pauses the YouTube mirror so no backlog of
+// stale frames/positions piles up and then races when we come back.
+document.addEventListener('visibilitychange', () => {
+  if (ytActive) send({ type: 'ytVisible', visible: document.visibilityState === 'visible' });
+});
 send({ type: 'ready' });
 send({ type: 'setLang', lang: state.lang });
 loadCatalog();
