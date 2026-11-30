@@ -45,8 +45,6 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastPlayback?: Playback; // the film currently playing here, so a recreated webview (view moved) can resume it
   private ytHidden = false; // webview hidden: keep polling playPos but don't forward YT state
   private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
-  private ytStallPos = -1; // last embed content position seen (for the stall detector)
-  private ytStallSince = 0; // when the embed position last advanced
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
 
@@ -118,43 +116,17 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         if (s.vid) this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: { id: s.vid } });
         // The embed refused to play (age-restricted, embedding off, removed): show why
         // instead of YouTube's blank "unavailable" frame. Surface each code only once.
+        // The watch page reports status != OK (age-restricted / region-locked /
+        // removed) as err 150 → show a clear message + "Open on YouTube".
         const err = typeof s.err === 'number' ? s.err : 0;
         if (err !== this.lastYtErr) {
           this.lastYtErr = err;
           if (err) {
             this.ytChannel.appendLine(`[mirror] player error code ${err}`);
-            if ((err === 101 || err === 150) && this.ytMirror?.canFallback()) {
-              // Embed refused (usually just "embedding disabled") → retry on the full
-              // watch page. If that's also blocked (truly age-restricted), it reports
-              // the error again and this branch shows the message (canFallback is false).
-              this.post({ type: 'ytMirror', state: 'starting' }); // spinner over the "unavailable" frame
-              void this.ytMirror.playWatchPageFallback(this.playPos);
-            } else {
-              this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
-            }
+            this.post({ type: 'ytMirror', state: 'blocked', message: ytErrMessage(err) });
           } else {
             this.post({ type: 'ytMirror', state: 'live' }); // recovered → hide overlay
           }
-        }
-        // Stall detector: the embed can't skip ads (cross-origin iframe), so an ad
-        // that errors or runs long freezes content time. The error state is NOT
-        // reported as PLAYING, so trigger whenever the position is frozen and the
-        // player isn't user-paused (2) or ended (0) — i.e. it *should* be moving.
-        // After ~8s frozen, switch to the full watch page, where the bootstrap skips
-        // ads. A normally-playing video advances its position, so it never trips.
-        const st = typeof s.st === 'number' ? s.st : -1;
-        const pos = Math.floor(typeof s.t === 'number' ? s.t : 0);
-        if (st !== 2 && st !== 0 && this.ytMirror?.canFallback()) {
-          if (pos !== this.ytStallPos) { this.ytStallPos = pos; this.ytStallSince = Date.now(); }
-          else if (this.ytStallSince && Date.now() - this.ytStallSince > 8000) {
-            this.ytChannel.appendLine('[mirror] embed stalled ~8s (ad/error) → watch page');
-            this.post({ type: 'ytMirror', state: 'starting' });
-            this.ytStallSince = 0;
-            void this.ytMirror.playWatchPageFallback(this.playPos);
-          }
-        } else {
-          this.ytStallPos = pos;
-          this.ytStallSince = Date.now();
         }
         if (this.ytHidden) return; // hidden webview: skip the post (no backlog to race on return)
         this.post({
@@ -463,7 +435,6 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'ytPlay':
           this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
-          this.ytStallPos = -1; this.ytStallSince = 0; // reset the stall detector
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           this.lock.claim({ kind: 'youtube', id: m.id, title: m.title ?? '', resume: { id: m.id } }, () => this.playPos);

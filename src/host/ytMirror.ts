@@ -32,8 +32,7 @@ export class YtMirror {
   private screencasting = false;
   private active = false; // a video is playing (used to scope pause/resume on hide)
   private currentId?: string;     // the video id currently requested
-  private fellBack = false;       // this id already switched to the full-watch-page fallback
-  private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (to remove later)
+  private watchScriptId?: string; // CDP id of the injected watch-page bootstrap (persists per Chrome)
   // Persistent Chrome profile: cookies + consent accumulate across sessions so
   // YouTube treats the hidden Chrome as a returning visitor (far fewer "an error
   // occurred" blocks) instead of a brand-new anonymous client every launch.
@@ -97,21 +96,24 @@ export class YtMirror {
     try {
       await this.ensure();
       this.currentId = id;
-      this.fellBack = false;
-      await this.clearWatchScript(); // a new play starts from the embed again, not a stale fallback
       await this.cmd('Emulation.setDeviceMetricsOverride', {
         width: this.vw, height: this.vh, deviceScaleFactor: 1, mobile: false,
       }, this.sessionId);
       // Start the screencast while still on the stable about:blank page. The first
-      // navigation (about:blank → http://localhost) swaps renderer processes and
-      // briefly detaches the session — starting the cast first makes it survive
-      // that swap (otherwise startScreencast throws "Not attached to an active page").
+      // navigation swaps renderer processes and briefly detaches the session —
+      // starting the cast first makes it survive that swap.
       if (!this.screencasting) await this.startScreencast();
-      // The real Chrome loads a localhost wrapper page that iframes the embed.
-      // A top-level embed URL shows "Error 153" (no embedder origin); framed from
-      // a valid http://localhost origin it plays normally.
-      const base = await this.ensureEmbedServer();
-      const url = `${base}/?v=${encodeURIComponent(id)}${start > 0 ? `&t=${Math.floor(start)}` : ''}`;
+      // Play the REAL youtube.com/watch page (not the IFrame embed). The embed
+      // refuses embed-disabled videos and mishandles ads; the full page plays them
+      // normally (ads load in the persistent profile) — this is how other VS Code
+      // YouTube players work. An injected bootstrap fills the frame and exposes the
+      // same __ytCtl/__ytState/__ytQueue hooks, driving the page's movie_player.
+      if (!this.watchScriptId) {
+        const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
+        this.watchScriptId = r?.result?.identifier as string | undefined;
+      }
+      const t = start > 1 ? `&t=${Math.floor(start)}` : '';
+      const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
       await this.cmd('Page.navigate', { url }, this.sessionId);
       this.lastQueueKey = '';
       this.startStatePolling();
@@ -122,39 +124,6 @@ export class YtMirror {
       this.log('play error: ' + (e instanceof Error ? e.message : String(e)));
       this.onState?.('error', e instanceof Error ? e.message : String(e));
     }
-  }
-
-  /** True while the current video could still be retried on the full watch page. */
-  canFallback(): boolean {
-    return !!this.sessionId && !!this.currentId && !this.fellBack;
-  }
-
-  /**
-   * The embed refused the video (owner disabled embedding). Reload it as the full
-   * youtube.com watch page in the same hidden Chrome — a real origin plays it. An
-   * injected bootstrap exposes the same __ytCtl/__ytState/__ytQueue (against the
-   * page's movie_player) and blows the player up to fill the frame. A genuinely
-   * age-restricted video reports status != OK here, surfacing the real reason.
-   */
-  async playWatchPageFallback(start = 0): Promise<void> {
-    if (!this.sessionId || !this.currentId || this.fellBack) return;
-    this.fellBack = true;
-    const id = this.currentId;
-    this.log(`embed → full watch page fallback for ${id}${start > 0 ? ` @${Math.floor(start)}s` : ''}`);
-    const r = await this.cmd('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_BOOTSTRAP }, this.sessionId).catch(() => undefined);
-    this.watchScriptId = r?.result?.identifier as string | undefined;
-    const t = start > 1 ? `&t=${Math.floor(start)}` : '';
-    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}&list=RD${encodeURIComponent(id)}${t}`;
-    await this.cmd('Page.navigate', { url }, this.sessionId).catch(() => {});
-    this.lastQueueKey = '';
-  }
-
-  /** Stop injecting the watch-page bootstrap (before going back to the embed flow). */
-  private async clearWatchScript(): Promise<void> {
-    if (this.sessionId && this.watchScriptId) {
-      await this.cmd('Page.removeScriptToEvaluateOnNewDocument', { identifier: this.watchScriptId }, this.sessionId).catch(() => {});
-    }
-    this.watchScriptId = undefined;
   }
 
   async input(evt: Record<string, unknown>): Promise<void> {
@@ -242,8 +211,6 @@ export class YtMirror {
   async stop(): Promise<void> {
     this.active = false;
     this.currentId = undefined;
-    this.fellBack = false;
-    await this.clearWatchScript();
     this.stopStatePolling();
     this.stopQueuePolling();
     if (this.sessionId && this.screencasting) {
@@ -565,12 +532,11 @@ const WATCH_BOOTSTRAP = `(function(){
   var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false};
   setInterval(function(){
     style();relocate();
-    // Auto-skip ads: click the skip button, else fast-forward the ad clip to its end.
+    // Click the "Skip" button when it appears; let un-skippable ads play normally
+    // (fast-forwarding the ad clip tends to make YouTube throw a playback error).
     try{var ap=mp();if(ap&&ap.classList&&ap.classList.contains('ad-showing')){
       var sb=document.querySelector('.ytp-ad-skip-button-modern,.ytp-ad-skip-button,.ytp-skip-ad-button');
       if(sb)sb.click();
-      var av=document.querySelector('video');
-      if(av&&av.duration&&isFinite(av.duration)){try{av.currentTime=av.duration;}catch(_){}}
     }}catch(_){}
     try{var p=mp();if(p&&p.getCurrentTime){
       S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
