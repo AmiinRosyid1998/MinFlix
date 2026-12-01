@@ -98,7 +98,8 @@ let ytNowPlaying: YtVideo | null = null;
 let ytSeeking = false;             // user is dragging the seekbar
 let ytListOpen = true;             // up-next panel expanded (open by default)
 let ytLastPaused = true;
-let ytQueueItems: YtVideo[] = [];  // the real Mix queue (from the player)
+let ytQueueItems: YtVideo[] = [];  // the Up Next list (the Mix; rebuilt from related only when exhausted)
+let ytRelatedFor = '';             // the video id the Up Next was last rebuilt from (on exhaustion)
 let ytQueueCurrent = -1;           // index of the now-playing item
 let ytMiniEl: HTMLElement | null = null;
 let ytFlipFirst: DOMRect | null = null; // player rect before a re-render (for the FLIP)
@@ -153,7 +154,7 @@ function takeoverPlay(h: HandoffMsg): void {
   } else {
     if (state.section !== 'film') { state.section = 'film'; search.value = ''; applySectionChrome('film'); }
     showOverlay(t('overlay.resuming'));
-    send({ type: 'resume', id: h.id, position: h.position });
+    send({ type: 'takeoverFilm' }); // resolve from the lock payload, not this window's progress store
   }
   handoff = null; renderHandoffBanner();
 }
@@ -838,6 +839,22 @@ function listBodyHtml(yt: YtState): string {
       ? yt.upNext.map((x, i) => ytRow(x, i)).join('')
       : `<div class="ytup__empty">${t('state.noResult')}</div>`;
 }
+// Highlight the row for the ACTUAL playing video (ytPlayingId), never the host's queue
+// index (unreliable during Mix transitions).
+function syncNowPlaying(fallback = -1): void {
+  const i = ytPlayingId ? ytQueueItems.findIndex((x) => x.id === ytPlayingId) : -1;
+  ytQueueCurrent = i >= 0 ? i : (fallback >= 0 ? fallback : ytQueueCurrent);
+  if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+}
+// The Up Next shown below the now-playing row: the current song's related videos (our
+// own scraper — reliable), refreshed per song. YouTube's getPlaylist is too flaky.
+function refreshUpNext(vid: string, title: string): void {
+  if (!vid) return;
+  ytQueueItems = [{ id: vid, title, channel: ytNowPlaying?.channel || '', duration: '' }];
+  ytQueueCurrent = 0;
+  if (ytRelatedFor !== vid) { ytRelatedFor = vid; send({ type: 'ytGetRelated', id: vid }); }
+  if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+}
 function refreshYtList(): void {
   const up = app.querySelector('#ytup') as HTMLElement | null;
   if (!up) return;
@@ -1012,10 +1029,14 @@ function updatePlayerUI(s: { t: number; d: number; paused: boolean; vol: number;
   if (s.vid && s.vid !== ytPlayingId) {
     ytPlayingId = s.vid;
     ytNowPlaying = { id: s.vid, title: s.title || ytNowPlaying?.title || '', channel: '', duration: '' };
+    state.yt.current = ytNowPlaying; // so related fetched for this id is accepted
     const h = app.querySelector('#ytwtitle'); if (h && s.title) h.textContent = s.title;
     if (s.title) send({ type: 'ytAddHistory', video: ytNowPlaying });
-    const qi = ytQueueItems.findIndex((x) => x.id === s.vid);
-    if (qi >= 0) { ytQueueCurrent = qi; refreshYtList(); } else highlightCurrent();
+    // Still inside the current list → just move the highlight (keep the list). Only when
+    // the song has left the list (the list is exhausted → YouTube autoplayed the next
+    // one outside it) do we rebuild the Up Next from that new song (it becomes #1).
+    if (ytQueueItems.some((x) => x.id === s.vid)) syncNowPlaying();
+    else refreshUpNext(s.vid, s.title || ytNowPlaying?.title || '');
   }
   if (ytMiniEl && !ytMiniEl.hidden) updateMiniTitle();
 }
@@ -1042,10 +1063,10 @@ function ytHistoryView(yt: YtState): string {
 function wireYtList(root: HTMLElement): void {
   root.querySelectorAll('.ytcard, .ytrow').forEach((el) => {
     const act = (): void => {
-      const qi = (el as HTMLElement).dataset.qi;
-      if (qi !== undefined) { send({ type: 'ytControl', cmd: 'at', arg: Number(qi) }); return; } // queue row → jump
+      // Every Up Next / card row plays that video fresh (the list is related-driven now,
+      // so there's no Mix index to jump to).
       const id = (el as HTMLElement).dataset.ytid as string;
-      openYtWatch(ytById.get(id) ?? { id, title: (el as HTMLElement).title, channel: '', duration: '' });
+      if (id) openYtWatch(ytById.get(id) ?? { id, title: (el as HTMLElement).title, channel: '', duration: '' });
     };
     el.addEventListener('click', act);
     el.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter' || (e as KeyboardEvent).key === ' ') { e.preventDefault(); act(); } });
@@ -1306,8 +1327,15 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       }
       break;
     case 'ytRelated':
-      if (state.yt.current && msg.id === state.yt.current.id) {
-        state.yt.upNext = msg.items; state.yt.upNextDone = true; indexYt(msg.items);
+      indexYt(msg.items);
+      if (ytPlayingId && msg.id === ytPlayingId) {
+        // Related for the NOW-PLAYING song → this is the Up Next (current on top, highlighted).
+        const cur = ytNowPlaying ?? { id: ytPlayingId, title: '', channel: '', duration: '' };
+        ytQueueItems = [cur, ...msg.items.filter((x) => x.id !== ytPlayingId)];
+        ytQueueCurrent = 0;
+        if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+      } else if (state.yt.current && msg.id === state.yt.current.id) {
+        state.yt.upNext = msg.items; state.yt.upNextDone = true;
         if (state.section === 'youtube' && state.yt.screen === 'watch') renderContent();
       }
       break;
@@ -1331,9 +1359,14 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       updatePlayerUI(msg);
       break;
     case 'ytQueue':
-      ytQueueItems = msg.items; ytQueueCurrent = msg.current;
-      if (msg.items.length) { indexYt(msg.items); }
-      if (state.section === 'youtube' && state.yt.screen === 'watch') refreshYtList();
+      if (msg.items.length) indexYt(msg.items);
+      // The Mix list IS the Up Next and persists as the song advances through it. Ignore
+      // a stale emit that doesn't include the now-playing video, so it never clobbers the
+      // list mid-transition (the list is only rebuilt once it's actually exhausted).
+      if (!ytPlayingId || msg.items.some((x) => x.id === ytPlayingId)) {
+        ytQueueItems = msg.items;
+        syncNowPlaying(msg.current);
+      }
       break;
     case 'ytResume':
       restoreYtWatch({ id: msg.id, title: msg.title, channel: '', duration: '' });

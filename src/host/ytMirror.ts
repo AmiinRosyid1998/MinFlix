@@ -73,6 +73,13 @@ export class YtMirror {
     this.lastQueueKey = '';
   }
 
+  /** Re-emit the queue NOW (not on the 2s timer) — called the instant the playing
+   *  video changes, so the Up Next list + now-playing highlight follow immediately. */
+  async refreshQueue(): Promise<void> {
+    this.lastQueueKey = '';
+    await this.pollQueue();
+  }
+
   /** The signed-in Google account's name/email, read from the profile (no network). */
   accountName(): string | undefined {
     try {
@@ -261,6 +268,7 @@ export class YtMirror {
       if (key === this.lastQueueKey) return;
       this.lastQueueKey = key;
       const current = Math.max(0, Math.min(qi, ids.length - 1));
+      this.log(`queue emit n=${ids.length} cur=${current} first=${ids[0]} nowId=${ids[current]}`);
       // Emit immediately (thumbnails + cached titles), then again once titles load.
       this.onQueue(this.queueItems(ids), current);
       await this.fetchTitles(ids);
@@ -628,7 +636,7 @@ const WATCH_BOOTSTRAP = `(function(){
     try{var ps=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.playabilityStatus;if(ps&&ps.status&&ps.status!=='OK')S.err=150;}catch(_){}
   },300);
   window.__ytState=function(){return JSON.stringify(S);};
-  window.__ytQueue=function(){try{var p=mp();return JSON.stringify({ids:(p.getPlaylist&&p.getPlaylist())||[],qi:(p.getPlaylistIndex&&p.getPlaylistIndex())||0});}catch(_){return '{}';}};
+  window.__ytQueue=function(){try{var p=mp();var list=(p.getPlaylist&&p.getPlaylist())||[];var d=p.getVideoData&&p.getVideoData();var vid=(d&&d.video_id)||'';var qi=vid?list.indexOf(vid):-1;if(qi<0){if(vid){list=[vid].concat(list);qi=0;}else qi=(p.getPlaylistIndex&&p.getPlaylistIndex())||0;}return JSON.stringify({ids:list,qi:qi});}catch(_){return '{}';}};
   window.__ytCtl=function(cmd,arg){try{var p=mp();if(!p)return;
     if(cmd==='play')p.playVideo();
     else if(cmd==='pause')p.pauseVideo();
@@ -666,7 +674,16 @@ var ID=${JSON.stringify(id)};
 var QIDS=${hasQueue ? JSON.stringify(queue!.ids) : 'null'};
 var QI=${hasQueue ? queue!.qi | 0 : 0};
 var START=${start > 0 ? Math.floor(start) : 0};
-var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,ready:false};
+var player=null, S={t:0,d:0,paused:true,vol:100,muted:false,vid:ID,title:'',q:'',err:0,ready:false,cont:'',inmix:true};
+var CONTINUED=false;
+// When a Mix runs out, YouTube autoplays a related video OUTSIDE the playlist (or a
+// finite hand-off list loops back to #1). SIGNAL the host (S.cont) to re-play the
+// CURRENT video as a fresh endless RD Mix — the host drives it (play()) so it resets
+// its queue/indicator tracking and the webview gets a fresh, correct Up Next.
+function continueMix(){if(CONTINUED||!player)return;CONTINUED=true;try{
+  var d=player.getVideoData&&player.getVideoData();
+  S.cont=(d&&d.video_id)||ID;
+}catch(_){}}
 function onYouTubeIframeAPIReady(){
   var SEEKED=false;
   // Seek explicitly once the CURRENT item (ID) actually starts — guard on the video id
@@ -681,12 +698,7 @@ function onYouTubeIframeAPIReady(){
       onReady:function(e){S.ready=true;try{if(QIDS&&QI>0)e.target.playVideoAt(QI);else e.target.playVideo();}catch(_){}},
       onStateChange:function(e){S.paused=(e.data!==1&&e.data!==3);
         if(e.data===1){S.err=0;maybeSeek();}
-        else if(e.data===0){try{ // ENDED: a finite hand-off list ran out → keep going with
-          // an RD Mix seeded from the last video, so Up Next never dead-ends.
-          var pl=player.getPlaylist()||[];var idx=player.getPlaylistIndex();
-          if(idx>=pl.length-1){var last=(player.getVideoData&&player.getVideoData().video_id)||ID;
-            player.loadPlaylist({list:'RD'+last,listType:'playlist',index:1});}
-        }catch(_){}}
+        else if(e.data===0)continueMix(); // ENDED (backup; the state watcher usually fires first)
       },
       onError:function(e){S.err=e.data||0;}
   }};
@@ -700,14 +712,22 @@ function onYouTubeIframeAPIReady(){
   }
   player=new YT.Player('player',cfg);
 }
-setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';S.st=player.getPlayerState?player.getPlayerState():null;}}catch(_){}},300);
+setInterval(function(){try{if(player&&player.getCurrentTime){S.t=player.getCurrentTime()||0;S.d=player.getDuration()||0;S.vol=player.getVolume();S.muted=player.isMuted();var d=player.getVideoData&&player.getVideoData();if(d){S.vid=d.video_id||S.vid;S.title=d.title||S.title;}S.q=(player.getPlaybackQuality&&player.getPlaybackQuality())||'';S.st=player.getPlayerState?player.getPlayerState():null;
+  var _pl=(player.getPlaylist&&player.getPlaylist())||[];var _i=S.vid?_pl.indexOf(S.vid):-1;
+  // Is the current video part of the Mix? (no playlist = a bare video → treat as in).
+  // The host re-seeds an endless Mix when this goes false (autoplay left the Mix).
+  S.inmix=(_pl.length===0)||(_i>=0);
+  // A finite hand-off list on its last item, ~2s before it loops back to #1 → extend.
+  if(!CONTINUED&&QIDS&&S.vid&&S.t>1&&_pl.length>1&&_i>=_pl.length-1&&S.d>0&&(S.d-S.t)<=2)continueMix();
+}}catch(_){}},300);
 window.__ytState=function(){return JSON.stringify(S);};
 window.__ytQueue=function(){try{
-  var list=player.getPlaylist()||[];var qi=player.getPlaylistIndex();
+  var list=player.getPlaylist()||[];
   var d=player.getVideoData&&player.getVideoData();var vid=(d&&d.video_id)||'';
-  // With videoId+playlist the current item may not be inside getPlaylist() yet (qi=-1);
-  // always present [current, ...rest] so the "Up next" and hand-off include now-playing.
-  if(vid&&list.indexOf(vid)<0){list=[vid].concat(list);qi=0;}else if(qi<0)qi=0;
+  // getPlaylistIndex() is UNRELIABLE for RD Mixes (returns e.g. 39 while the seed at
+  // index 0 is playing) → derive the now-playing index from the actual video id.
+  var qi=vid?list.indexOf(vid):-1;
+  if(qi<0){if(vid){list=[vid].concat(list);qi=0;}else{qi=player.getPlaylistIndex()||0;}}
   return JSON.stringify({ids:list,qi:qi});
 }catch(_){return '{}';}};
 window.__ytCtl=function(cmd,arg){try{if(!player)return;

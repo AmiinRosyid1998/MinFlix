@@ -47,6 +47,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
   private lastYtErr = 0; // last YouTube player error code surfaced (avoid re-posting every poll)
   // Stall/pause diagnostics for the YouTube mirror (logged to the "MinFlix YouTube" channel).
   private ytDiagT = -1; private ytDiagTAt = 0; private ytStallLogged = false; private ytDiagPaused = true;
+  private ytContHandled = ''; // last "continue with Mix" video id already acted on (avoid re-firing)
   private lastSubtitle: string | null = null; // the viewer's chosen subtitle track, restored on resume
   private lastAudio = { soundOn: false, volume: 1 }; // the viewer's audio choice, restored on resume
   private ytQueueIds: string[] = []; // the live YT queue (video ids) — handed off so another window reproduces it exactly
@@ -118,10 +119,12 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
       mirror.onState = (state, message) => this.post({ type: 'ytMirror', state, message });
       mirror.onPlayerState = (s) => {
         if (typeof s.t === 'number') this.playPos = s.t; // keep the lock's position fresh
-        this.diagnosePlayback(s); // log stalls / unexpected pauses (the ~40s-stuck investigation)
-        // Mix auto-advanced inside the mirror → refresh the lock title so other windows
-        // update. Carry the live queue so a hand-off reproduces the exact "Up next".
+        this.diagnosePlayback(s); // log stalls / unexpected pauses (non-music ~40s-stuck investigation)
+        // Let YouTube's own autoplay carry playback when a Mix ends; the webview rebuilds
+        // the Up Next from the new song's related videos. (No host re-seed = no restart.)
+        const vidChanged = !!s.vid && s.vid !== this.ytCurrentId;
         if (s.vid) { this.ytCurrentId = s.vid; this.lock.updateCurrent({ id: s.vid, title: s.title || '', resume: this.ytResume() }); }
+        if (vidChanged) void this.ytMirror?.refreshQueue(); // keep the hand-off lock's queue fresh
         // The embed refused to play (age-restricted, embedding off, removed): show why
         // instead of YouTube's blank "unavailable" frame. Surface each code only once.
         const err = typeof s.err === 'number' ? s.err : 0;
@@ -423,6 +426,45 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         }
+        case 'takeoverFilm': {
+          // Another window is playing a film — take it over using the lock's own payload
+          // (stream + position + subtitle + volume), NOT this window's progress store
+          // (which may not have this film at all). That was why film hand-off failed.
+          const o = this.lock.activeOther();
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const r: any = o?.resume;
+          // New lock format: resume = {ctx, sub, vol, snd}. Old format: resume = ctx (has .stream).
+          const ctx = r && r.ctx && r.ctx.stream ? r.ctx : (r && r.stream ? r : null);
+          this.ytChannel.appendLine(`[film] takeover other=${o ? o.kind : 'null'} ctx=${!!ctx} id=${o?.id ?? ''} pos=${o?.position ?? ''}`);
+          let resolveCtx: typeof this.lastResolve;
+          let sub: string | null = null; let vol = 1; let snd = false;
+          if (o && o.kind === 'film' && ctx) {
+            resolveCtx = { stream: ctx.stream, metaType: ctx.metaType, id: ctx.id, title: ctx.title, poster: ctx.poster, forceReencode: false, runtime: ctx.runtime };
+            sub = typeof r.sub === 'string' ? r.sub : null;
+            vol = typeof r.vol === 'number' ? r.vol : 1;
+            snd = !!r.snd;
+          } else if (o && o.kind === 'film') {
+            // Fallback: resolve from our own progress store if we happen to have this film.
+            const p = this.progress.get(o.id);
+            if (p && p.stream) resolveCtx = { stream: p.stream, metaType: p.metaType, id: p.id, title: p.name, poster: p.poster, forceReencode: false, runtime: p.duration };
+            else resolveCtx = undefined;
+          } else {
+            resolveCtx = undefined;
+          }
+          if (!resolveCtx) { post({ type: 'streamError', message: t('host.resumeFail') }); break; }
+          this.lastResolve = resolveCtx;
+          this.lastSubtitle = sub;
+          this.lastAudio = { soundOn: snd, volume: vol };
+          try {
+            const pos = typeof o?.position === 'number' ? o.position : 0;
+            const pb = await this.resolvePlayback(resolveCtx, false, Math.max(0, Math.floor(pos - 3)), true);
+            post({ type: 'playback', playback: { ...pb, resumeSubtitle: sub, resumeVolume: vol, resumeSoundOn: snd } });
+          } catch (e) {
+            this.ytChannel.appendLine(`[film] takeover failed: ${e instanceof Error ? e.message : String(e)}`);
+            post({ type: 'streamError', message: e instanceof Error ? e.message : String(e) });
+          }
+          break;
+        }
         case 'addAddon':
           await this.addAddon();
           break;
@@ -458,10 +500,12 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
           setLang(m.lang);
           break;
         case 'setSubtitle':
-          this.lastSubtitle = m.trackId; // remembered so a view-move reload restores it
+          this.lastSubtitle = m.trackId; // remembered so a view-move reload / hand-off restores it
+          this.refreshFilmLock();
           break;
         case 'setAudio':
           this.lastAudio = { soundOn: m.soundOn, volume: m.volume };
+          this.refreshFilmLock();
           break;
         case 'checkServer':
           await this.server.ensureStarted();
@@ -494,6 +538,7 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
         case 'ytPlay': {
           this.ytHidden = false; // an explicit play means the webview is on-screen
           this.lastYtErr = 0; // clear any stale "unavailable" from the previous video
+          this.ytContHandled = ''; // a new play resets the "list ended" continuation guard
           this.lastPlayback = undefined; // film is no longer the active playback here
           this.playPos = m.start ?? 0;
           // A take-over carries the origin window's exact queue; a fresh play doesn't.
@@ -617,10 +662,24 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     return `WEBVTT\n\n${raw.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`;
   }
 
+  /** The film hand-off payload stored in the lock: the stream context plus the viewer's
+   *  subtitle/volume choice, so another window reproduces the exact film + settings. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private filmResume(ctx: any): any {
+    return { ctx, sub: this.lastSubtitle, vol: this.lastAudio.volume, snd: this.lastAudio.soundOn };
+  }
+
+  /** Keep the film lock's hand-off payload current as the viewer changes subtitle/volume. */
+  private refreshFilmLock(): void {
+    if (!this.lastPlayback || !this.lastResolve) return; // only while a film is the active playback here
+    this.lock.updateResume(this.filmResume(this.lastResolve));
+  }
+
   private async resolvePlayback(
     ctx: { stream: StreamOption; metaType: string; id: string; title: string; poster?: string; runtime?: number },
     forceReencode: boolean,
     seekTime: number,
+    keepPrefs = false,
   ): Promise<Playback> {
     const { stream, metaType, id, title, poster } = ctx;
     this.transcoder.stopAll(); // a single active playback at a time
@@ -655,17 +714,20 @@ export class CineDockViewProvider implements vscode.WebviewViewProvider {
     const hint = ctx.runtime ?? 0;
     const finalDuration = hint > 0 && (!duration || duration < hint * 0.5) ? hint : duration;
 
+    // A different film starts fresh (no subtitle, muted); seek/retry of the same film —
+    // and a cross-window take-over (keepPrefs) — keep the choices. Reset BEFORE claiming
+    // so the lock's resume payload carries the right subtitle/volume for a hand-off.
+    if (!keepPrefs && this.lastPlayback?.id !== id) { this.lastSubtitle = null; this.lastAudio = { soundOn: false, volume: 1 }; }
+
     // Take the single-playback slot (any other window playing stops on its next poll).
     this.playPos = seekTime;
-    this.lock.claim({ kind: 'film', id, title, resume: ctx }, () => this.playPos);
+    this.lock.claim({ kind: 'film', id, title, resume: this.filmResume(ctx) }, () => this.playPos);
 
     const playback: Playback = {
       id, metaType, title, poster,
       directUrl: playlistUrl, transcodeUrl: playlistUrl, isHls: true,
       subtitles, duration: finalDuration, startOffset: seekTime,
     };
-    // A different film starts fresh (no subtitle, muted); seek/retry of the same film keeps the choices.
-    if (this.lastPlayback?.id !== id) { this.lastSubtitle = null; this.lastAudio = { soundOn: false, volume: 1 }; }
     this.lastPlayback = playback;
     return playback;
   }

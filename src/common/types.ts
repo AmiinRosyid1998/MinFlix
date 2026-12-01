@@ -162,6 +162,7 @@ export type ClientMessage =
   | { type: 'serverAction'; action: 'stop' | 'clearCache' }
   | { type: 'getContinue' }
   | { type: 'resume'; id: string; position?: number }
+  | { type: 'takeoverFilm' }
   | { type: 'setLang'; lang: 'id' | 'en' }
   | { type: 'retryReencode' }
   | { type: 'seek'; time: number }
