@@ -605,11 +605,6 @@ for($i=0; $i -lt 20; $i++){
 // __ytCtl/__ytState/__ytQueue hooks the embed uses — driving the page's own
 // movie_player (identical API). Reports status != OK (e.g. age gate) as err 150.
 const WATCH_BOOTSTRAP = `(function(){
-  // Offscreen window reads as hidden → YouTube pauses. Force always-visible/focused.
-  try{Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});
-  Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});
-  document.hasFocus=function(){return true;};
-  document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(_){}
   var CSS="html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}"
     +"ytd-masthead,#masthead-container,tp-yt-app-header{display:none!important}"
     +"#movie_player,.html5-video-player{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important}"
@@ -621,9 +616,6 @@ const WATCH_BOOTSTRAP = `(function(){
   var S={t:0,d:0,paused:true,vol:100,muted:false,vid:'',title:'',q:'',err:0,ready:false,ad:false,st:null};
   setInterval(function(){
     style();relocate();
-    // Auto-skip ads so a non-music video doesn't stall on an unskipped pre/mid-roll.
-    try{var sk=document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');if(sk)sk.click();
-    S.ad=!!document.querySelector('.ad-showing,.ytp-ad-player-overlay,.ytp-ad-module');}catch(_){}
     try{var p=mp();if(p&&p.getCurrentTime){
       S.t=p.getCurrentTime()||0;S.d=p.getDuration()||0;
       if(p.getVolume)S.vol=p.getVolume();if(p.isMuted)S.muted=p.isMuted();
